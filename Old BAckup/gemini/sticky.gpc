@@ -1,0 +1,35 @@
+fix32 cv_flag = 0.;
+fix32 aim_x   = 0.;
+fix32 aim_y   = 0.;
+
+main {
+    if (gcv_ready()) {
+        gcv_read(0, &cv_flag);
+        if (cv_flag == 1.) {
+            gcv_read(4, &aim_x);
+// 			led_set(LED_3, 100.0, 0);
+// 					printf("flag=%.2f aim_x=%.2f aim_y=%.2f", cv_flag, aim_x, aim_y);
+			gcv_read(8, &aim_y);
+        } else {
+            aim_x = 0.;
+            aim_y = 0.;
+			led_set(LED_3, 0.0, 0);
+        }
+    }
+
+
+    if (cv_flag == 1. && get_actual(BUTTON_8) > 0.) {
+        set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + aim_x, -100., 100.));
+        set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + aim_y, -100., 100.));
+		
+    }
+	
+	if (aim_x != 0. && get_actual(BUTTON_8) > 0.) {
+		set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + aim_x, -100., 100.));
+	}
+	
+	if (aim_y != 0. && get_actual(BUTTON_8) > 0.) {
+		set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + aim_y, -100., 100.));
+	}
+	
+}

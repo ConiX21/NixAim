@@ -1,0 +1,66 @@
+#pragma METAINFO("Example - Aim Stabilizer", 1, 0, "pablogroup")
+
+#include <ps4.gph> 
+
+
+// INPUT INITIALIZATION
+//
+// ----------------------------------------------------------------------------------------------------------------
+
+#define MOV_RY_AXIS                    PS4_RY
+#define MOV_RX_AXIS                    PS4_RX
+#define ADS                            PS4_L2
+#define SHOOT                          PS4_R2
+fix32                                  NOT_USE;
+
+
+// USER CONFIGURABLE VARIABLES
+//
+// ----------------------------------------------------------------------------------------------------------------
+
+// Adjust from 1-100 (set it to 100 to turn it off). 
+int     aim_stabilizer_sensitivity   = 90;
+
+
+main {
+    if(get_val(ADS) && get_val(SHOOT)) {
+        sensitivity(MOV_RY_AXIS, NOT_USE, (fix32) aim_stabilizer_sensitivity);
+        sensitivity(MOV_RX_AXIS, NOT_USE, (fix32) aim_stabilizer_sensitivity);
+    }
+}
+
+
+// FUNCTIONS
+//
+// ----------------------------------------------------------------------------------------------------------------
+
+// This is a ported T1 function no longer supported by T2 (this is literally the code from T1, provided by Jefferson Koppe).
+void sensitivity(uint8 i, fix32 m, fix32 s) {
+   fix32 v = get_val(i);
+   if(v) {
+      if(m) {
+         v = (v > 0.0) ? midpoint(v, m) : midpoint(v * -1.0, m) * -1.0;
+      }
+      if(s) {
+         v = (v * s) / 100.0;
+      }
+      if(v > 100.0) v = 100.0;
+      else if(v < -100.0) v = -100.0;
+      set_val(i, v);
+   }
+   return;
+}
+fix32 midpoint(fix32 v, fix32 m) {
+   if(v <= m) return((v * 50.0) / m);
+   return(((50.0 * (v - m)) / (100.0 - m)) + 50.0);
+}
+
+
+/* <shortdesc>
+<br />
+This reduces the sensitivity of your right stick while you are shooting. Set the aim_stabilizer_sensitivity variable to 100 if you wish to turn this off.
+</shortdesc>
+
+<keywords>
+aim stabilizer
+</keywords> */

@@ -1,0 +1,30 @@
+#pragma METAINFO("GCV_SIMPLE_RELAY", 1, 15, "")
+
+uint8 found = 0;
+uint8 b_hi = 0, b_lo = 0;
+int16 raw_x = 0, raw_y = 0;
+
+int16 unpack_be_int16(uint8 hi, uint8 lo) {
+    int16 val = (int16)hi * 256 + (int16)lo;
+    if (hi >= 128) val -= 65536;
+    return val;
+}
+
+main {
+    if (gcv_ready()) {
+        gcv_read(0, &found);
+        gcv_read(1, &b_hi); gcv_read(2, &b_lo);
+        raw_x = unpack_be_int16(b_hi, b_lo);
+        gcv_read(3, &b_hi); gcv_read(4, &b_lo);
+        raw_y = unpack_be_int16(b_hi, b_lo);
+    }
+    if (found == 1) {
+        set_led(LED_1, 1);
+        set_val(STICK_1_X, (fix32)raw_x / 100.0);
+        set_val(STICK_1_Y, (fix32)raw_y / 100.0);
+    } else {
+        set_led(LED_1, 0);
+        set_val(STICK_1_X, 0.0);
+        set_val(STICK_1_Y, 0.0);
+    }
+}

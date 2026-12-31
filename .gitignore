@@ -1,4 +1,16 @@
-# Build & caches
+# Captures vidéo / datasets (trop lourds pour GitHub)
+captures/
+
+# Environnements virtuels & caches Python
+venv312/
+**/venv312/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build C++ & binaires
 build/
 **/build/
 *.exe
@@ -10,16 +22,15 @@ build/
 *.pdb
 
 # Dépendances téléchargées & poids IA (trop lourds pour GitHub)
-third_party/
+cpp/third_party/
+cpp/hat_game/
 *.zip
 *.onnx
 *.engine
 *.pt
+*.pth
 *.timing
 *.profile
-
-# Dossier de comparaison temporaire
-hat_game/
 
 # IDE / OS
 .vscode/

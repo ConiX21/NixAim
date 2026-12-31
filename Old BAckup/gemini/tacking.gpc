@@ -1,0 +1,249 @@
+#pragma METAINFO("GCV_AIM_L2_CENTER_PULL", 1, 15, "")
+
+#define INVERT_X          0
+#define INVERT_Y          0
+
+// Biais fixe éventuel (en unités normalisées ; laisser à 0.0 si dynamique)
+#define BIAS_X            0.0
+#define BIAS_Y            0.0
+
+// Fenêtre morte minimale pour forcer l'alignement central
+#define ZERO_ERR_X        0.0005
+#define ZERO_ERR_Y        0.0008
+
+// Pas de frein artificiel dans la zone proche du centre
+#define KNEE_X            0.020
+#define KNEE_Y            0.025
+#define KNEE_FLOOR        1.00
+
+// Droit de passage manuel
+#define MANUAL_OVERRIDE   35.0
+#define HARD_OVERRIDE     88.0
+
+// Gains, anticipation et rattrapage terminal renforcés
+#define GAIN_X            520.0
+#define GAIN_Y            400.0
+#define LEAD_X            220.0
+#define LEAD_Y            135.0
+#define INTEG_GAIN_X      58.0
+#define INTEG_GAIN_Y      44.0
+#define INTEG_MAX         0.095
+#define ACQ_BOOST_X       1.25
+#define ACQ_BOOST_Y       1.18
+#define VEL_SMOOTH        0.48
+#define MIN_STICK_X       6.2
+#define MIN_STICK_Y       5.0
+#define MAX_STICK_X       100.0
+#define MAX_STICK_Y       98.0
+
+// Lissage asymétrique : attaque franche, descente contrôlée
+#define SMOOTH_UP_X       0.97
+#define SMOOTH_UP_Y       0.93
+#define SMOOTH_DOWN_X     0.80
+#define SMOOTH_DOWN_Y     0.76
+
+// Temps de communication et maintien d'élan sur micro-coupure
+#define TIMEOUT_MS        160
+#define COAST_MS          95
+
+uint8  found = 0;
+uint8  b_hi = 0;
+uint8  b_lo = 0;
+int16  raw_x = 0;
+int16  raw_y = 0;
+uint32 last_rx = 0;
+uint32 last_valid_target = 0;
+bool   has_rx = FALSE;
+bool   was_active_target = FALSE;
+uint8  acq_frames = 0;
+
+fix32  prev_err_x = 0.0;
+fix32  prev_err_y = 0.0;
+fix32  vel_x = 0.0;
+fix32  vel_y = 0.0;
+fix32  integ_x = 0.0;
+fix32  integ_y = 0.0;
+bool   has_prev_err = FALSE;
+
+fix32  prev_sx = 0.0;
+fix32  prev_sy = 0.0;
+
+int16 unpack_be_int16(uint8 hi_byte, uint8 lo_byte) {
+    int16 val = (int16)hi_byte * 256 + (int16)lo_byte;
+    if (hi_byte >= 128) {
+        val -= 65536;
+    }
+    return val;
+}
+
+fix32 slew_smooth(fix32 prev, fix32 target, fix32 up_rate, fix32 down_rate) {
+    fix32 rate = (abs(target) >= abs(prev)) ? up_rate : down_rate;
+    return prev + (target - prev) * rate;
+}
+
+fix32 shaping_factor(fix32 abs_err, fix32 knee) {
+    fix32 ratio = 0.0;
+    if (knee <= 0.0 || abs_err >= knee) {
+        return 1.0;
+    }
+    ratio = abs_err / knee;
+    return KNEE_FLOOR + (1.0 - KNEE_FLOOR) * ratio;
+}
+
+main {
+    uint32 now = system_time();
+    bool   l2_down = is_active(BUTTON_8);
+    fix32  manual_x = get_actual(STICK_1_X);
+    fix32  manual_y = get_actual(STICK_1_Y);
+    fix32  err_x = 0.0;
+    fix32  err_y = 0.0;
+    fix32  inst_vel_x = 0.0;
+    fix32  inst_vel_y = 0.0;
+    fix32  boost_x = 1.0;
+    fix32  boost_y = 1.0;
+    fix32  target_x = 0.0;
+    fix32  target_y = 0.0;
+    fix32  sx = 0.0;
+    fix32  sy = 0.0;
+    fix32  sign = 1.0;
+    bool   active_target = FALSE;
+
+    if (gcv_ready()) {
+        gcv_read(0, &found);
+        gcv_read(1, &b_hi);
+        gcv_read(2, &b_lo);
+        raw_x = unpack_be_int16(b_hi, b_lo);
+        gcv_read(3, &b_hi);
+        gcv_read(4, &b_lo);
+        raw_y = unpack_be_int16(b_hi, b_lo);
+        last_rx = now;
+        has_rx = TRUE;
+        if (found == 1) {
+            last_valid_target = now;
+        }
+    }
+
+    if (!has_rx || (now - last_rx) > TIMEOUT_MS) {
+        found = 0;
+        raw_x = 0;
+        raw_y = 0;
+    }
+
+    active_target = (found == 1) || ((now - last_valid_target) <= COAST_MS && last_valid_target > 0);
+
+    if (l2_down) {
+        if (active_target && !was_active_target) {
+            acq_frames = 8;
+        }
+        was_active_target = active_target;
+
+        if (abs(manual_x) >= HARD_OVERRIDE || abs(manual_y) >= HARD_OVERRIDE) {
+            prev_sx = 0.0;
+            prev_sy = 0.0;
+            vel_x = 0.0;
+            vel_y = 0.0;
+            integ_x = 0.0;
+            integ_y = 0.0;
+            acq_frames = 0;
+            has_prev_err = FALSE;
+            set_val(STICK_1_X, manual_x);
+            set_val(STICK_1_Y, manual_y);
+        } else if (abs(manual_x) >= MANUAL_OVERRIDE || abs(manual_y) >= MANUAL_OVERRIDE) {
+            prev_sx = prev_sx * 0.5;
+            prev_sy = prev_sy * 0.5;
+            vel_x = vel_x * 0.5;
+            vel_y = vel_y * 0.5;
+            integ_x = integ_x * 0.5;
+            integ_y = integ_y * 0.5;
+        } else if (active_target) {
+            if (acq_frames > 0) {
+                boost_x = ACQ_BOOST_X;
+                boost_y = ACQ_BOOST_Y;
+                acq_frames--;
+            }
+
+            err_x = ((fix32)raw_x / 10000.0) + BIAS_X;
+            err_y = ((fix32)raw_y / 10000.0) + BIAS_Y;
+            if (INVERT_X) { err_x = err_x * -1.0; }
+            if (INVERT_Y) { err_y = err_y * -1.0; }
+
+            if (found == 1) {
+                if (has_prev_err) {
+                    inst_vel_x = clamp(err_x - prev_err_x, -0.06, 0.06);
+                    inst_vel_y = clamp(err_y - prev_err_y, -0.06, 0.06);
+                    vel_x = vel_x + (inst_vel_x - vel_x) * VEL_SMOOTH;
+                    vel_y = vel_y + (inst_vel_y - vel_y) * VEL_SMOOTH;
+                }
+                prev_err_x = err_x;
+                prev_err_y = err_y;
+                has_prev_err = TRUE;
+
+                if ((integ_x * err_x) < 0.0) { integ_x = 0.0; }
+                if ((integ_y * err_y) < 0.0) { integ_y = 0.0; }
+
+                if (abs(err_x) > ZERO_ERR_X && abs(err_x) < 0.14) {
+                    integ_x = clamp(integ_x * 0.90 + err_x * 0.12, -INTEG_MAX, INTEG_MAX);
+                } else {
+                    integ_x = integ_x * 0.70;
+                }
+                if (abs(err_y) > ZERO_ERR_Y && abs(err_y) < 0.14) {
+                    integ_y = clamp(integ_y * 0.90 + err_y * 0.12, -INTEG_MAX, INTEG_MAX);
+                } else {
+                    integ_y = integ_y * 0.70;
+                }
+            } else {
+                vel_x = vel_x * 0.78;
+                vel_y = vel_y * 0.78;
+                integ_x = integ_x * 0.60;
+                integ_y = integ_y * 0.60;
+            }
+
+            if (abs(err_x) > ZERO_ERR_X) {
+                target_x = (err_x * GAIN_X * boost_x * shaping_factor(abs(err_x), KNEE_X))
+                           + (vel_x * LEAD_X)
+                           + (integ_x * INTEG_GAIN_X);
+                sign = (target_x >= 0.0) ? 1.0 : -1.0;
+                if (abs(target_x) < MIN_STICK_X) { target_x = sign * MIN_STICK_X; }
+                target_x = clamp(target_x, -MAX_STICK_X, MAX_STICK_X);
+            }
+
+            if (abs(err_y) > ZERO_ERR_Y) {
+                target_y = (err_y * GAIN_Y * boost_y * shaping_factor(abs(err_y), KNEE_Y))
+                           + (vel_y * LEAD_Y)
+                           + (integ_y * INTEG_GAIN_Y);
+                sign = (target_y >= 0.0) ? 1.0 : -1.0;
+                if (abs(target_y) < MIN_STICK_Y) { target_y = sign * MIN_STICK_Y; }
+                target_y = clamp(target_y, -MAX_STICK_Y, MAX_STICK_Y);
+            }
+
+            sx = slew_smooth(prev_sx, target_x, SMOOTH_UP_X, SMOOTH_DOWN_X);
+            sy = slew_smooth(prev_sy, target_y, SMOOTH_UP_Y, SMOOTH_DOWN_Y);
+            prev_sx = sx;
+            prev_sy = sy;
+
+            set_val(STICK_1_X, clamp(manual_x + sx, -100.0, 100.0));
+            set_val(STICK_1_Y, clamp(manual_y + sy, -100.0, 100.0));
+        } else {
+            prev_sx = prev_sx * 0.40;
+            prev_sy = prev_sy * 0.40;
+            vel_x = 0.0;
+            vel_y = 0.0;
+            integ_x = 0.0;
+            integ_y = 0.0;
+            acq_frames = 0;
+            has_prev_err = FALSE;
+            set_val(STICK_1_X, clamp(manual_x + prev_sx, -100.0, 100.0));
+            set_val(STICK_1_Y, clamp(manual_y + prev_sy, -100.0, 100.0));
+        }
+    } else {
+        prev_sx = 0.0;
+        prev_sy = 0.0;
+        vel_x = 0.0;
+        vel_y = 0.0;
+        integ_x = 0.0;
+        integ_y = 0.0;
+        acq_frames = 0;
+        was_active_target = FALSE;
+        has_prev_err = FALSE;
+    }
+}

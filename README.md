@@ -1,34 +1,15 @@
 # NixAim
 
-Pipeline C++17 / Qt6 / Direct3D 11 temps réel pour la vision par ordinateur (corps + nametags alliés/ennemis) et l'envoi HID Titan Two.
+Projet de vision par ordinateur temps réel (détection corps + nametags alliés/ennemis) et contrôle HID Titan Two.
 
-## Architecture
-- **Capture vidéo** ([src/elgato_mf.hpp](src/elgato_mf.hpp)) : Windows Media Foundation asynchrone (`IMFSourceReaderCallback`) en **1080p @ 120 FPS (`NV12` non compressé)** sur Elgato 4K S, ring buffer 4 slots pré-alloués.
-- **Rendu plein écran** ([src/d3d11_renderer.hpp](src/d3d11_renderer.hpp)) : Direct3D 11 Flip-Model (`DXGI_SWAP_EFFECT_FLIP_DISCARD`, VSync / DirectFlip VRR) avec shader HLSL `NV12 -> RGB` (BT.709) et overlays vectoriels GPU.
-- **Inférence IA** ([src/yolo.hpp](src/yolo.hpp)) : ONNX Runtime GPU 1.22.0 (**TensorRT FP16** avec cache moteur dans `build/trt_cache/`, fallback CUDA / CPU) sur ROI centrale `640x640`.
-- **Contrôle HID** ([src/titan_hid.hpp](src/titan_hid.hpp)) : protocole Titan Two (`0x2508:0x0032`) via `SDL2-hidapi` (ou `hidapi` natif) avec reconnexion automatique.
-- **Suivi & visée** ([src/main.cpp](src/main.cpp)) : filtrage alliés (`cls == 0`), association corps/nametag ennemi (`cls == 1`), visée torse (`0.42`), prédiction vitesse (`vx/vy`) et lissage stick.
+## Structure du projet
+- `cpp/` : Pipeline temps réel C++17 / Qt6 / Direct3D 11 / ONNX Runtime (TensorRT FP16) + HID Titan Two (voir [cpp/README.md](cpp/README.md)).
+- `test_model_on_elgato.py` : Prototype Python de tracking double modèle (COCO + nametag) sur flux Elgato avec envoi HID Titan Two.
+- `diag.py` : Script de diagnostic caméra / YOLO / Titan Two.
+- `extractor.py` : Extraction de frames depuis les captures vidéo pour l'entraînement.
+- `test_tagname.py` : Test rapide du modèle de détection de nametags.
+- `runs/` : Configurations et métriques d'entraînement YOLO (les poids `.pt`/`.onnx`/`.engine` sont exclus via `.gitignore`).
+- `Old BAckup/` : Anciennes versions et scripts GPC / Python / Arduino.
 
-## Prérequis (Windows + MSYS2 UCRT64)
-- MSYS2 UCRT64 : `Qt6` (Widgets), `OpenCV 5`, `SDL2`, `cmake`, `ninja`, `g++`
-- ONNX Runtime GPU (`onnxruntime-win-x64-gpu-1.22.0`) extrait dans `third_party/onnxruntime/`
-- DLLs CUDA 12 / cuDNN 9 / TensorRT 10 (référencées dans `lancer.bat`)
-- Modèles ONNX : `yolo26n.onnx` (corps) et `best.onnx` (nametags)
-
-## Compilation & lancement
-```bash
-# Depuis MSYS2 UCRT64 :
-bash construire.sh
-```
-```bat
-:: Depuis PowerShell / CMD :
-.\lancer.bat
-```
-
-## Raccourcis clavier
-- `F` : Plein écran
-- `H` : Afficher / masquer le HUD
-- `V` : Basculer `VSync` / `DirectFlip/VRR`
-- `R` : Basculer `ROI 640` / `FULL`
-- `B` : Basculer `SEQ` / `ASYNC`
-- `Q` / `Échap` : Quitter (remet le stick Titan Two à `0`)
+## Fichiers exclus du dépôt
+Les captures vidéo (`captures/`), environnements virtuels (`venv312/`), artefacts de compilation (`cpp/build/`), SDK ONNX Runtime (`cpp/third_party/`) et poids IA (`*.pt`, `*.onnx`, `*.engine`) sont ignorés par `.gitignore`.

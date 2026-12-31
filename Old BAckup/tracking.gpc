@@ -1,0 +1,30 @@
+#pragma METAINFO("GCV_L2_LOCK", 1, 15, "")
+
+fix32 cv_flag   = 0.0;
+fix32 example_x = 0.0;
+fix32 example_y = 0.0;
+bool  l2_down   = FALSE;
+
+main {
+    l2_down = is_active(BUTTON_8);
+
+    if (gcv_ready()) {
+        gcv_read(0, &cv_flag);
+        if (cv_flag == 1.0) {
+            gcv_read(4, &example_x);
+            gcv_read(8, &example_y);
+        } else {
+            example_x = 0.0;
+            example_y = 0.0;
+        }
+    }
+
+    // L2 maintenu ET cible détectée → ajoute la correction au stick manuel
+    if (l2_down && cv_flag == 1.0) {
+        // STICK_R = stick droit (pour viser)
+        // get_actual() récupère la valeur manuelle pour ne pas l'écraser
+        set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + example_x, -100.0, 100.0));
+        set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + example_y, -100.0, 100.0));
+    }
+    // Sinon : on ne touche à rien → le stick droit manuel reste libre
+}

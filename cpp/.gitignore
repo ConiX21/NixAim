@@ -1,0 +1,27 @@
+# Build & caches
+build/
+**/build/
+*.exe
+*.obj
+*.o
+*.a
+*.dll
+*.lib
+*.pdb
+
+# Dépendances téléchargées & poids IA (trop lourds pour GitHub)
+third_party/
+*.zip
+*.onnx
+*.engine
+*.pt
+*.timing
+*.profile
+
+# Dossier de comparaison temporaire
+hat_game/
+
+# IDE / OS
+.vscode/
+.DS_Store
+Thumbs.db
