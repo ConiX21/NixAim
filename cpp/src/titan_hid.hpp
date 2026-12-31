@@ -6,7 +6,15 @@
 #include <string>
 #include <vector>
 
-#if defined(HAVE_HIDAPI)
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <setupapi.h>
+#include <hidsdi.h>
+#include <hidpi.h>
+#elif defined(HAVE_HIDAPI)
 #include <hidapi/hidapi.h>
 #elif defined(HAVE_SDL_HIDAPI)
 #include <SDL_hidapi.h>
@@ -49,7 +57,9 @@ inline std::array<uint8_t, 65> buildPacket(const std::vector<double> &values) {
 class TitanTwoHid {
 public:
     explicit TitanTwoHid(int index = 0) : index_(index) {
-#if defined(HAVE_HIDAPI)
+#if defined(_WIN32)
+        initialized_ = true;
+#elif defined(HAVE_HIDAPI)
         initialized_ = (hid_init() == 0);
 #elif defined(HAVE_SDL_HIDAPI)
         initialized_ = (SDL_hid_init() == 0);
@@ -59,7 +69,9 @@ public:
 
     ~TitanTwoHid() {
         close();
-#if defined(HAVE_HIDAPI)
+#if defined(_WIN32)
+        // Rien à libérer globalement
+#elif defined(HAVE_HIDAPI)
         if (initialized_) hid_exit();
 #elif defined(HAVE_SDL_HIDAPI)
         if (initialized_) SDL_hid_exit();
@@ -70,7 +82,9 @@ public:
     TitanTwoHid &operator=(const TitanTwoHid &) = delete;
 
     static const char *backendName() {
-#if defined(HAVE_HIDAPI)
+#if defined(_WIN32)
+        return "win32-hid";
+#elif defined(HAVE_HIDAPI)
         return "hidapi";
 #elif defined(HAVE_SDL_HIDAPI)
         return "SDL2-hidapi";
@@ -82,7 +96,136 @@ public:
     bool open(int index, bool verbose = false) {
         close();
         index_ = index;
-#if defined(HAVE_HIDAPI) || defined(HAVE_SDL_HIDAPI)
+#if defined(_WIN32)
+        GUID hidGuid{};
+        HidD_GetHidGuid(&hidGuid);
+
+        HDEVINFO devInfo = SetupDiGetClassDevsW(
+            &hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (devInfo == INVALID_HANDLE_VALUE) {
+            if (verbose) {
+                std::cerr << "[TitanTwo] SetupDiGetClassDevsW a echoue.\n";
+            }
+            return false;
+        }
+
+        struct FoundDev {
+            std::wstring path;
+            uint16_t usagePage = 0;
+            uint16_t usage = 0;
+            uint16_t outReportLen = 65;
+        };
+        std::vector<FoundDev> found;
+
+        SP_DEVICE_INTERFACE_DATA ifData{};
+        ifData.cbSize = sizeof(ifData);
+        for (DWORD i = 0; SetupDiEnumDeviceInterfaces(devInfo, nullptr, &hidGuid, i, &ifData); ++i) {
+            DWORD reqSize = 0;
+            SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, nullptr, 0, &reqSize, nullptr);
+            if (reqSize == 0) continue;
+
+            std::vector<uint8_t> buf(reqSize);
+            auto *detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W *>(buf.data());
+            detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+            if (!SetupDiGetDeviceInterfaceDetailW(devInfo, &ifData, detail, reqSize, nullptr, nullptr)) {
+                continue;
+            }
+
+            // Ouverture sans accès R/W uniquement pour lire VID/PID et capacités HID
+            HANDLE probe = CreateFileW(
+                detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, 0, nullptr);
+            if (probe == INVALID_HANDLE_VALUE) continue;
+
+            HIDD_ATTRIBUTES attrs{};
+            attrs.Size = sizeof(attrs);
+            const BOOL okAttr = HidD_GetAttributes(probe, &attrs);
+            if (okAttr && attrs.VendorID == kVendorId && attrs.ProductID == kProductId) {
+                FoundDev fd;
+                fd.path = detail->DevicePath;
+                PHIDP_PREPARSED_DATA ppd = nullptr;
+                if (HidD_GetPreparsedData(probe, &ppd)) {
+                    HIDP_CAPS caps{};
+                    if (HidP_GetCaps(ppd, &caps) == HIDP_STATUS_SUCCESS) {
+                        fd.usagePage = caps.UsagePage;
+                        fd.usage = caps.Usage;
+                        if (caps.OutputReportByteLength > 0) {
+                            fd.outReportLen = caps.OutputReportByteLength;
+                        }
+                    }
+                    HidD_FreePreparsedData(ppd);
+                }
+                found.push_back(std::move(fd));
+            }
+            CloseHandle(probe);
+        }
+        SetupDiDestroyDeviceInfoList(devInfo);
+
+        if (found.empty()) {
+            if (verbose) {
+                std::cerr << "[TitanTwo] Aucun peripherique HID detecte (VID=0x2508, PID=0x0032, backend="
+                          << backendName() << "). Verifie le cable PROG USB et ferme Gtuner IV.\n";
+            }
+            return false;
+        }
+
+        if (verbose) {
+            for (size_t i = 0; i < found.size(); ++i) {
+                std::cerr << "[TitanTwo] Interface #" << i
+                          << " usage_page=0x" << std::hex << found[i].usagePage
+                          << " usage=0x" << found[i].usage << std::dec
+                          << " out_len=" << found[i].outReportLen << "\n";
+            }
+        }
+
+        auto tryOpen = [&](const FoundDev &fd) -> bool {
+            HANDLE h = CreateFileW(
+                fd.path.c_str(), GENERIC_WRITE | GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileW(
+                    fd.path.c_str(), GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            }
+            if (h == INVALID_HANDLE_VALUE) return false;
+            writeEv_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!writeEv_) {
+                CloseHandle(h);
+                return false;
+            }
+            handle_ = h;
+            outReportLen_ = fd.outReportLen;
+            return true;
+        };
+
+        if (index_ >= 0 && index_ < static_cast<int>(found.size())) {
+            if (tryOpen(found[index_])) {
+                if (verbose) {
+                    std::cerr << "[TitanTwo] Ouvert sur interface #" << index_
+                              << " via " << backendName() << " (out_len=" << outReportLen_ << ").\n";
+                }
+                return true;
+            }
+        }
+        for (int k = 0; k < static_cast<int>(found.size()); ++k) {
+            if (k == index_) continue;
+            if (tryOpen(found[k])) {
+                if (verbose) {
+                    std::cerr << "[TitanTwo] Ouvert en fallback sur interface #" << k
+                              << " via " << backendName() << " (out_len=" << outReportLen_ << ").\n";
+                }
+                return true;
+            }
+        }
+
+        if (verbose) {
+            std::cerr << "[TitanTwo] Peripherique trouve mais ouverture refusee (acces exclusif / Gtuner IV ouvert ? err="
+                      << GetLastError() << ").\n";
+        }
+        return false;
+#elif defined(HAVE_HIDAPI) || defined(HAVE_SDL_HIDAPI)
         if (!initialized_) return false;
 
 #if defined(HAVE_HIDAPI)
@@ -129,7 +272,6 @@ public:
             return dev_ != nullptr;
         };
 
-        // Essaie d'abord l'index demande, puis bascule sur la premiere interface ouvrable.
         if (index_ >= 0 && index_ < static_cast<int>(paths.size())) {
             if (tryOpenPath(paths[index_])) {
                 if (verbose) {
@@ -162,19 +304,34 @@ public:
     }
 
     bool reconnect() {
-        return open(index_, false);
+        const bool ok = open(index_, false);
+        if (ok) {
+            std::cerr << "[TitanTwo] Reconnecte sur interface #" << index_
+                      << " via " << backendName() << ".\n";
+        }
+        return ok;
     }
 
     void close() {
-#if defined(HAVE_HIDAPI)
+#if defined(_WIN32)
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            send({1.0, 0.0, 0.0});
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+        if (writeEv_) {
+            CloseHandle(writeEv_);
+            writeEv_ = nullptr;
+        }
+#elif defined(HAVE_HIDAPI)
         if (dev_) {
-            send({0.0, 0.0, 0.0});
+            send({1.0, 0.0, 0.0});
             hid_close(dev_);
             dev_ = nullptr;
         }
 #elif defined(HAVE_SDL_HIDAPI)
         if (dev_) {
-            send({0.0, 0.0, 0.0});
+            send({1.0, 0.0, 0.0});
             SDL_hid_close(dev_);
             dev_ = nullptr;
         }
@@ -182,7 +339,9 @@ public:
     }
 
     bool isOpen() const {
-#if defined(HAVE_HIDAPI) || defined(HAVE_SDL_HIDAPI)
+#if defined(_WIN32)
+        return handle_ != INVALID_HANDLE_VALUE;
+#elif defined(HAVE_HIDAPI) || defined(HAVE_SDL_HIDAPI)
         return dev_ != nullptr;
 #else
         return false;
@@ -190,7 +349,45 @@ public:
     }
 
     int send(const std::vector<double> &values) {
-#if defined(HAVE_HIDAPI)
+#if defined(_WIN32)
+        if (handle_ == INVALID_HANDLE_VALUE) return -1;
+        auto pkt = buildPacket(values);
+
+        const uint8_t *bufPtr = pkt.data();
+        DWORD bufLen = static_cast<DWORD>(pkt.size());
+        std::vector<uint8_t> padded;
+        if (outReportLen_ > pkt.size()) {
+            padded.assign(outReportLen_, 0);
+            std::copy(pkt.begin(), pkt.end(), padded.begin());
+            bufPtr = padded.data();
+            bufLen = static_cast<DWORD>(padded.size());
+        }
+
+        OVERLAPPED ol{};
+        ol.hEvent = writeEv_;
+        DWORD written = 0;
+        BOOL ok = WriteFile(handle_, bufPtr, bufLen, &written, &ol);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                // Débranchement USB -> ferme pour permettre la reconnexion automatique
+                if (err == ERROR_DEVICE_NOT_CONNECTED || err == ERROR_GEN_FAILURE) {
+                    CloseHandle(handle_);
+                    handle_ = INVALID_HANDLE_VALUE;
+                }
+                return -1;
+            }
+            const DWORD waitRes = WaitForSingleObject(writeEv_, 200);
+            if (waitRes != WAIT_OBJECT_0) {
+                CancelIo(handle_);
+                return -1;
+            }
+            if (!GetOverlappedResult(handle_, &ol, &written, FALSE)) {
+                return -1;
+            }
+        }
+        return static_cast<int>(written);
+#elif defined(HAVE_HIDAPI)
         if (!dev_) return -1;
         auto pkt = buildPacket(values);
         return hid_write(dev_, pkt.data(), pkt.size());
@@ -207,7 +404,11 @@ public:
 private:
     int index_ = 0;
     bool initialized_ = false;
-#if defined(HAVE_HIDAPI)
+#if defined(_WIN32)
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    HANDLE writeEv_ = nullptr;
+    uint16_t outReportLen_ = 65;
+#elif defined(HAVE_HIDAPI)
     hid_device *dev_ = nullptr;
 #elif defined(HAVE_SDL_HIDAPI)
     SDL_hid_device *dev_ = nullptr;

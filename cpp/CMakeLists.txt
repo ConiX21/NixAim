@@ -39,7 +39,7 @@ target_link_libraries(elgato PRIVATE
 )
 
 if(WIN32)
-    target_link_libraries(elgato PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler winmm)
+    target_link_libraries(elgato PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler winmm hid setupapi)
 endif()
 
 if(ORT_INCLUDE_DIR AND ORT_LIBRARY)

@@ -76,6 +76,10 @@ constexpr double kVelLissage   = 0.60;
 constexpr double kVelMaxPxS    = 1000.0;
 constexpr double kVelDeadzone  = 60.0;
 
+// Test HID manuel (touche T) : rotation à droite pendant 2 s (compatible script GPC input_test)
+constexpr double kTestRotateStick      = 50.0;
+constexpr int    kTestRotateDurationMs = 2000;
+
 #ifdef _WIN32
 inline void addRectLines(std::vector<D3DLineVertex> &out,
                          const cv::Rect &rc,
@@ -132,7 +136,7 @@ class Fenetre : public QWidget {
 public:
     Fenetre(int camIndex, int titanIndex, int gpuIndex)
         : camIndex_(camIndex), titanIndex_(titanIndex), gpuIndex_(gpuIndex) {
-        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, V=VRR/VSync, H=HUD, B=Async/Seq, R=ROI, Q=quitter)");
+        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, V=VRR/VSync, H=HUD, B=Async/Seq, R=ROI, T=test T2, Q=quitter)");
         resize(1280, 720);
 
 #ifdef _WIN32
@@ -228,6 +232,19 @@ protected:
             break;
         case Qt::Key_B:
             bodyAsync_ = !bodyAsync_;
+            break;
+        case Qt::Key_T:
+            if (!e->isAutoRepeat()) {
+                const auto until = std::chrono::steady_clock::now() +
+                                   std::chrono::milliseconds(kTestRotateDurationMs);
+                const int64_t untilMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            until.time_since_epoch())
+                                            .count();
+                testRotateUntilMs_.store(untilMs, std::memory_order_relaxed);
+                capCv_.notify_one();
+                std::cerr << "[Test HID] Touche T: rotation droite (+" << kTestRotateStick
+                          << ") pendant " << (kTestRotateDurationMs / 1000.0) << " s\n";
+            }
             break;
         default:
             QWidget::keyPressEvent(e);
@@ -681,6 +698,18 @@ private:
         double vy = 0.0;
         double smoothRx = 0.0;
         double smoothRy = 0.0;
+        bool testRotateWasActive = false;
+
+        auto getTestRotate = [&]() -> std::pair<bool, double> {
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+            const int64_t untilMs = testRotateUntilMs_.load(std::memory_order_relaxed);
+            if (untilMs > nowMs) {
+                return {true, static_cast<double>(untilMs - nowMs) / 1000.0};
+            }
+            return {false, 0.0};
+        };
 
         while (continuer_) {
             const auto nowRetry = std::chrono::steady_clock::now();
@@ -689,11 +718,29 @@ private:
                 t2.reconnect();
             }
 
+            const auto [testActivePre, testRemPre] = getTestRotate();
+
             if (capError_) {
-                annonce(QString("T2:%1 | Elgato introuvable (cam %2, MF/DSHOW).")
+                int wTest = 0;
+                if (testActivePre) {
+                    wTest = t2.send({1.0, kTestRotateStick, 0.0});
+                    testRotateWasActive = true;
+                } else if (testRotateWasActive) {
+                    wTest = t2.send({1.0, 0.0, 0.0});
+                    testRotateWasActive = false;
+                    std::cerr << "[Test HID] Fin rotation droite (reset {1.0, 0.0})\n";
+                }
+                const QString testInfo = testActivePre
+                                             ? QString(" | TEST T2:+%1 (%2s, w=%3)")
+                                                   .arg(kTestRotateStick, 0, 'f', 0)
+                                                   .arg(testRemPre, 0, 'f', 1)
+                                                   .arg(wTest)
+                                             : QString();
+                annonce(QString("T2:%1 | Elgato introuvable (cam %2, MF/DSHOW).%3")
                             .arg(t2.isOpen() ? "OK" : "OFF")
-                            .arg(camIndex_));
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            .arg(camIndex_)
+                            .arg(testInfo));
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 continue;
             }
 
@@ -711,7 +758,17 @@ private:
                     camFps = capFps_;
                 }
             }
-            if (slotIdx < 0) continue;
+            if (slotIdx < 0) {
+                if (testActivePre) {
+                    t2.send({1.0, kTestRotateStick, 0.0});
+                    testRotateWasActive = true;
+                } else if (testRotateWasActive) {
+                    t2.send({1.0, 0.0, 0.0});
+                    testRotateWasActive = false;
+                    std::cerr << "[Test HID] Fin rotation droite (reset {1.0, 0.0})\n";
+                }
+                continue;
+            }
 
             const FrameSlot &slot = ring_[slotIdx];
             const int frameW = slot.width;
@@ -959,7 +1016,26 @@ private:
             smoothRx = kSmoothStick * smoothRx + (1.0 - kSmoothStick) * rx;
             smoothRy = kSmoothStick * smoothRy + (1.0 - kSmoothStick) * ry;
 
-            const int written = t2.send({found ? 1.0 : 0.0, smoothRx, smoothRy});
+            const auto [testActive, testRemSec] = getTestRotate();
+            int written = 0;
+            double sentRx = smoothRx;
+            double sentRy = smoothRy;
+            if (testActive) {
+                sentRx = kTestRotateStick;
+                sentRy = 0.0;
+                written = t2.send({1.0, sentRx, sentRy});
+                testRotateWasActive = true;
+            } else if (testRotateWasActive) {
+                sentRx = 0.0;
+                sentRy = 0.0;
+                smoothRx = 0.0;
+                smoothRy = 0.0;
+                written = t2.send({1.0, 0.0, 0.0});
+                testRotateWasActive = false;
+                std::cerr << "[Test HID] Fin rotation droite (reset {1.0, 0.0})\n";
+            } else {
+                written = t2.send({found ? 1.0 : 0.0, smoothRx, smoothRy});
+            }
 
             ++yoloCount;
             const auto nowYolo = std::chrono::steady_clock::now();
@@ -971,8 +1047,14 @@ private:
                 yoloFpsAtomic_.store(fps);
             }
 
+            const QString testBanner = testActive
+                                           ? QString(" | TEST T2:+%1 (%2s)")
+                                                 .arg(kTestRotateStick, 0, 'f', 0)
+                                                 .arg(testRemSec, 0, 'f', 1)
+                                           : QString();
+
             const QString msg = QString(
-                "T2:%1(%2) | %3(%4) | YOLO:%5 DISP:%6 CAM:%7 (tot:%8ms) | P:%9 E:%10 A:%11 C:%12 | rx:%13 ry:%14")
+                "T2:%1(%2) | %3(%4) | YOLO:%5 DISP:%6 CAM:%7 (tot:%8ms) | P:%9 E:%10 A:%11 C:%12 | rx:%13 ry:%14%15")
                 .arg(t2.isOpen() ? "OK" : "OFF")
                 .arg(written)
                 .arg(QString::fromStdString(yoloBody->providerName()))
@@ -985,8 +1067,9 @@ private:
                 .arg(tagsEnnemis.size())
                 .arg(tagsAlliesRects.size())
                 .arg(cibles.size())
-                .arg(smoothRx, 0, 'f', 1)
-                .arg(smoothRy, 0, 'f', 1);
+                .arg(sentRx, 0, 'f', 1)
+                .arg(sentRy, 0, 'f', 1)
+                .arg(testBanner);
 
             {
                 std::lock_guard<std::mutex> verrou(mutex_);
@@ -1011,7 +1094,7 @@ private:
             bodyWorker.join();
         }
 
-        t2.send({0.0, 0.0, 0.0});
+        t2.send({1.0, 0.0, 0.0});
     }
 
     static constexpr int kRingSize = 4;
@@ -1057,6 +1140,7 @@ private:
     std::atomic<bool> capError_{false};
     std::atomic<bool> roiActif_{true};
     std::atomic<bool> bodyAsync_{false}; // SEQ par défaut : évite la sérialisation Stream 0 entre 2 threads CUDA
+    std::atomic<int64_t> testRotateUntilMs_{0}; // Fin du test rotation droite touche T (steady_clock ms)
 
     // Partagé worker -> D3D11 (overlays légers)
     std::mutex mutex_;
