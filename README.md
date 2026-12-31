@@ -12,4 +12,4 @@ Projet de vision par ordinateur temps réel (détection corps + nametags alliés
 - `Old BAckup/` : Anciennes versions et scripts GPC / Python / Arduino.
 
 ## Fichiers exclus du dépôt
-Les captures vidéo (`captures/`), environnements virtuels (`venv312/`), artefacts de compilation (`cpp/build/`), SDK ONNX Runtime (`cpp/third_party/`) et poids IA (`*.pt`, `*.onnx`, `*.engine`) sont ignorés par `.gitignore`.
+Les vidéos brutes (`captures/videos/`, `*.mp4`), environnements virtuels (`venv312/`), artefacts de compilation (`cpp/build/`), SDK ONNX Runtime (`cpp/third_party/`) et poids IA (`*.pt`, `*.onnx`, `*.engine`) sont ignorés par `.gitignore`.

@@ -1,5 +1,9 @@
-# Captures vidéo / datasets (trop lourds pour GitHub)
-captures/
+# Vidéos de capture (trop lourdes pour GitHub)
+captures/videos/
+*.mp4
+*.mkv
+*.avi
+*.mov
 
 # Environnements virtuels & caches Python
 venv312/
