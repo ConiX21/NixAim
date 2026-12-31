@@ -22,6 +22,12 @@ struct D3DLineVertex {
     float r, g, b, a;
 };
 
+struct D3DOverlayLabel {
+    float xVid = 0.0f; // X en pixels vidéo (bord gauche du label)
+    float yVid = 0.0f; // Y en pixels vidéo (bas du label, juste au-dessus de la boîte)
+    int kind = 0;      // 0 = ALLY, 1 = ENEMY
+};
+
 class D3D11Renderer {
 public:
     D3D11Renderer() = default;
@@ -282,7 +288,41 @@ public:
         }
     }
 
-    void renderAndPresent(const std::vector<D3DLineVertex> &lines, bool drawHud, bool vsync) {
+    void uploadLabelBgra(int kind, const uint8_t *bgraData, int width, int height, int stepBytes) {
+        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0 || kind < 0 || kind >= kNumLabels) return;
+        if (labelW_[kind] != width || labelH_[kind] != height || !texLabel_[kind]) {
+            if (srvLabel_[kind]) { srvLabel_[kind]->Release(); srvLabel_[kind] = nullptr; }
+            if (texLabel_[kind]) { texLabel_[kind]->Release(); texLabel_[kind] = nullptr; }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(width);
+            td.Height = static_cast<UINT>(height);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DYNAMIC;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, &texLabel_[kind]))) return;
+            if (FAILED(device_->CreateShaderResourceView(texLabel_[kind], nullptr, &srvLabel_[kind]))) return;
+            labelW_[kind] = width;
+            labelH_[kind] = height;
+        }
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (SUCCEEDED(ctx_->Map(texLabel_[kind], 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+            auto *dst = static_cast<uint8_t *>(map.pData);
+            const size_t rowBytes = static_cast<size_t>(width) * 4;
+            for (int y = 0; y < height; ++y) {
+                std::memcpy(dst + y * map.RowPitch, bgraData + static_cast<size_t>(y) * stepBytes, rowBytes);
+            }
+            ctx_->Unmap(texLabel_[kind], 0);
+        }
+    }
+
+    void renderAndPresent(const std::vector<D3DLineVertex> &lines,
+                          const std::vector<D3DOverlayLabel> &labels,
+                          bool drawHud,
+                          bool vsync) {
         if (!ctx_ || !rtv_ || !swapChain_) return;
 
         const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -345,6 +385,43 @@ public:
                 ctx_->PSSetShader(psLine_, nullptr, 0);
                 ctx_->Draw(static_cast<UINT>(count), 0);
             }
+            // 2b) Badges texte GPU (ALLY / ENEMY) posés au-dessus des boîtes (0 upload par frame)
+            if (!labels.empty()) {
+                const float blendFactor[4] = {0, 0, 0, 0};
+                ctx_->RSSetState(rasterState_);
+                ctx_->OMSetBlendState(blendState_, blendFactor, 0xFFFFFFFF);
+                ctx_->IASetInputLayout(nullptr);
+                ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                ctx_->VSSetShader(vsQuad_, nullptr, 0);
+                ctx_->PSSetShader(psBgra_, nullptr, 0);
+                ctx_->PSSetSamplers(0, 1, &sampler_);
+
+                for (const auto &lbl : labels) {
+                    if (lbl.kind < 0 || lbl.kind >= kNumLabels) continue;
+                    ID3D11ShaderResourceView *srv = srvLabel_[lbl.kind];
+                    const float bw = static_cast<float>(labelW_[lbl.kind]);
+                    const float bh = static_cast<float>(labelH_[lbl.kind]);
+                    if (!srv || bw <= 0.0f || bh <= 0.0f) continue;
+
+                    float lx = vp.TopLeftX + lbl.xVid * static_cast<float>(scale);
+                    float ly = vp.TopLeftY + lbl.yVid * static_cast<float>(scale) - bh - 2.0f;
+                    lx = std::clamp(lx, vp.TopLeftX, std::max(vp.TopLeftX, vp.TopLeftX + vp.Width - bw));
+                    ly = std::clamp(ly, vp.TopLeftY, std::max(vp.TopLeftY, vp.TopLeftY + vp.Height - bh));
+
+                    D3D11_VIEWPORT lblVp{};
+                    lblVp.TopLeftX = lx;
+                    lblVp.TopLeftY = ly;
+                    lblVp.Width = bw;
+                    lblVp.Height = bh;
+                    lblVp.MinDepth = 0.0f;
+                    lblVp.MaxDepth = 1.0f;
+                    ctx_->RSSetViewports(1, &lblVp);
+                    ctx_->PSSetShaderResources(0, 1, &srv);
+                    ctx_->Draw(4, 0);
+                }
+                ID3D11ShaderResourceView *nullSrv[1] = {nullptr};
+                ctx_->PSSetShaderResources(0, 1, nullSrv);
+            }
         }
 
         // 3) Barre HUD semi-transparente en bas de la fenêtre (0 fenêtre enfant -> Direct Flip actif !)
@@ -383,6 +460,11 @@ public:
         auto safeRelease = [](auto *&p) {
             if (p) { p->Release(); p = nullptr; }
         };
+        for (int i = 0; i < kNumLabels; ++i) {
+            safeRelease(srvLabel_[i]);
+            safeRelease(texLabel_[i]);
+            labelW_[i] = labelH_[i] = 0;
+        }
         safeRelease(srvHud_);
         safeRelease(texHud_);
         safeRelease(srvBgra_);
@@ -627,6 +709,12 @@ private:
     int vidW_ = 0;
     int vidH_ = 0;
     bool vidIsNv12_ = false;
+
+    static constexpr int kNumLabels = 2;
+    ID3D11Texture2D *texLabel_[kNumLabels] = {nullptr, nullptr};
+    ID3D11ShaderResourceView *srvLabel_[kNumLabels] = {nullptr, nullptr};
+    int labelW_[kNumLabels] = {0, 0};
+    int labelH_[kNumLabels] = {0, 0};
 
     ID3D11Texture2D *texHud_ = nullptr;
     ID3D11ShaderResourceView *srvHud_ = nullptr;

@@ -1,10 +1,12 @@
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QFont>
+#include <QFontMetrics>
 #include <QGuiApplication>
 #include <QImage>
 #include <QKeyEvent>
 #include <QPainter>
+#include <QPen>
 #include <QResizeEvent>
 #include <QScreen>
 #include <QShowEvent>
@@ -63,9 +65,10 @@ struct FrameSlot {
 constexpr int kModelSize       = 640; // ROI centrale 640x640 (zéro resize)
 constexpr int kTitanIndex      = 0;
 
-// Paramètres alignés sur test_model_on_elgato.py
-constexpr float kConfBody      = 0.40f;
-constexpr float kConfNametag   = 0.40f;
+// Paramètres calibrés pour détection plein écran 1080p->640 (échelle exacte d'entraînement de best.onnx)
+constexpr float kConfBody      = 0.30f;
+constexpr float kConfNametag   = 0.25f;
+constexpr int kTagHoldMs       = 160; // Persistance visuelle anti-clignotement des tags/boîtes (ms)
 constexpr int kAssocMaxDx      = 200;
 constexpr int kAssocMaxDy      = 300;
 constexpr double kRatioViseeY  = 0.42;
@@ -98,6 +101,44 @@ inline void addRectLines(std::vector<D3DLineVertex> &out,
     out.push_back({x2, y1, r, g, b, a}); out.push_back({x2, y2, r, g, b, a});
     out.push_back({x2, y2, r, g, b, a}); out.push_back({x1, y2, r, g, b, a});
     out.push_back({x1, y2, r, g, b, a}); out.push_back({x1, y1, r, g, b, a});
+}
+
+inline void addThickRectLines(std::vector<D3DLineVertex> &out,
+                              const cv::Rect &rc,
+                              int imgW,
+                              int imgH,
+                              float r,
+                              float g,
+                              float b,
+                              float a) {
+    addRectLines(out, rc, imgW, imgH, r, g, b, a);
+    if (rc.width > 4 && rc.height > 4) {
+        addRectLines(out, cv::Rect(rc.x - 1, rc.y - 1, rc.width + 2, rc.height + 2), imgW, imgH, r, g, b, a * 0.9f);
+    }
+}
+
+inline QImage makeBadgeImage(const QString &text, const QColor &bgColor) {
+    QFont font("Consolas");
+    font.setPixelSize(13);
+    font.setBold(true);
+    const QFontMetrics fm(font);
+    const int padX = 7;
+    const int w = std::max(44, fm.horizontalAdvance(text) + padX * 2);
+    const int h = 20;
+
+    QImage img(w, h, QImage::Format_ARGB32);
+    img.fill(Qt::transparent);
+    QPainter p(&img);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setRenderHint(QPainter::TextAntialiasing, true);
+    p.setPen(QPen(QColor(255, 255, 255, 190), 1.0));
+    p.setBrush(bgColor);
+    p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 4.0, 4.0);
+    p.setFont(font);
+    p.setPen(Qt::white);
+    p.drawText(QRect(0, 0, w, h), Qt::AlignCenter, text);
+    p.end();
+    return img;
 }
 
 inline void addCircleLines(std::vector<D3DLineVertex> &out,
@@ -136,7 +177,7 @@ class Fenetre : public QWidget {
 public:
     Fenetre(int camIndex, int titanIndex, int gpuIndex)
         : camIndex_(camIndex), titanIndex_(titanIndex), gpuIndex_(gpuIndex) {
-        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, V=VRR/VSync, H=HUD, B=Async/Seq, R=ROI, T=test T2, Q=quitter)");
+        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, V=VRR/VSync, H=HUD, R=overlay, Z=ROI/Full, B=Async/Seq, T=test T2, Q=quitter)");
         resize(1280, 720);
 
 #ifdef _WIN32
@@ -147,6 +188,8 @@ public:
 #endif
 
         statusRecu_ = "Initialisation TensorRT FP16 / CUDA...";
+        badgeAllyImg_  = makeBadgeImage("ALLY",  QColor(0, 145, 235, 230));
+        badgeEnemyImg_ = makeBadgeImage("ENEMY", QColor(220, 25, 25, 235));
 
         if (QScreen *scr = QGuiApplication::primaryScreen()) {
             std::cerr << "[Display] Ecran principal: " << scr->size().width() << "x"
@@ -228,6 +271,11 @@ protected:
             dispCv_.notify_one();
             break;
         case Qt::Key_R:
+            showOverlays_ = !showOverlays_;
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            break;
+        case Qt::Key_Z:
             roiActif_ = !roiActif_;
             break;
         case Qt::Key_B:
@@ -309,9 +357,19 @@ private:
             std::cerr << "[D3D11] Echec initialisation Direct3D 11.\n";
             return;
         }
+        if (!badgeAllyImg_.isNull()) {
+            renderer.uploadLabelBgra(0, badgeAllyImg_.constBits(), badgeAllyImg_.width(), badgeAllyImg_.height(),
+                                     static_cast<int>(badgeAllyImg_.bytesPerLine()));
+        }
+        if (!badgeEnemyImg_.isNull()) {
+            renderer.uploadLabelBgra(1, badgeEnemyImg_.constBits(), badgeEnemyImg_.width(), badgeEnemyImg_.height(),
+                                     static_cast<int>(badgeEnemyImg_.bytesPerLine()));
+        }
 
         std::vector<D3DLineVertex> lineVerts;
-        lineVerts.reserve(1024);
+        lineVerts.reserve(2048);
+        std::vector<D3DOverlayLabel> overlayLabels;
+        overlayLabels.reserve(32);
         uint64_t lastDispSeq = 0;
         int dispCount = 0;
         double lastRenderMs = 0.0;
@@ -327,13 +385,16 @@ private:
                 std::unique_lock<std::mutex> lk(dispMutex_);
                 dispCv_.wait_for(lk, std::chrono::milliseconds(16), [&]() {
                     return !continuer_ || resizeDirty_.load() || hudDirty_.load() ||
-                           dispNotifySeq_.load() != lastDispSeq;
+                           overlayDirty_.load() || dispNotifySeq_.load() != lastDispSeq;
                 });
             }
             if (!continuer_) break;
 
             if (resizeDirty_.exchange(false)) {
                 renderer.resize(pendingW_.load(), pendingH_.load());
+                needRedraw = true;
+            }
+            if (overlayDirty_.exchange(false)) {
                 needRedraw = true;
             }
 
@@ -379,21 +440,30 @@ private:
 
             if (!needRedraw) continue;
 
-            // Construit les lignes GPU (ROI + boîtes + cibles)
+            // Construit les lignes GPU (ROI + boîtes + cibles) et les badges ALLY / ENEMY si activés (touche R)
             lineVerts.clear();
-            if (vidW > 0 && vidH > 0) {
+            overlayLabels.clear();
+            if (showOverlays_.load() && vidW > 0 && vidH > 0) {
                 std::lock_guard<std::mutex> verrou(mutex_);
                 if (roiRectRecu_.width > 0 && roiRectRecu_.height > 0) {
                     addRectLines(lineVerts, roiRectRecu_, vidW, vidH, 0.0f, 0.85f, 0.0f, 0.7f);
                 }
                 for (const auto &r : personnesRecues_) {
-                    addRectLines(lineVerts, r, vidW, vidH, 0.45f, 0.45f, 0.45f, 0.85f);
+                    addRectLines(lineVerts, r, vidW, vidH, 0.45f, 0.45f, 0.45f, 0.75f);
+                }
+                for (const auto &b : corpsAlliesRecus_) {
+                    addThickRectLines(lineVerts, b, vidW, vidH, 0.0f, 0.75f, 1.0f, 0.95f);
+                }
+                for (const auto &b : corpsEnnemisRecus_) {
+                    addThickRectLines(lineVerts, b, vidW, vidH, 1.0f, 0.15f, 0.15f, 0.95f);
                 }
                 for (const auto &a : tagsAlliesRecus_) {
-                    addRectLines(lineVerts, a, vidW, vidH, 0.0f, 0.70f, 1.0f, 1.0f);
+                    addThickRectLines(lineVerts, a, vidW, vidH, 0.0f, 0.75f, 1.0f, 1.0f);
+                    overlayLabels.push_back({static_cast<float>(a.x), static_cast<float>(a.y), 0});
                 }
                 for (const auto &t : tagsRecus_) {
-                    addRectLines(lineVerts, t, vidW, vidH, 1.0f, 0.1f, 0.1f, 1.0f);
+                    addThickRectLines(lineVerts, t, vidW, vidH, 1.0f, 0.12f, 0.12f, 1.0f);
+                    overlayLabels.push_back({static_cast<float>(t.x), static_cast<float>(t.y), 1});
                 }
                 for (const auto &c : ciblesRecues_) {
                     addCircleLines(lineVerts, c.x, c.y, 8.0, vidW, vidH, 0.0f, 1.0f, 0.0f, 1.0f);
@@ -411,7 +481,7 @@ private:
             }
 
             const auto r0 = std::chrono::steady_clock::now();
-            renderer.renderAndPresent(lineVerts, showHud_.load(), vsync_.load());
+            renderer.renderAndPresent(lineVerts, overlayLabels, showHud_.load(), vsync_.load());
             const auto r1 = std::chrono::steady_clock::now();
             lastRenderMs = std::chrono::duration<double, std::milli>(r1 - r0).count();
 
@@ -629,6 +699,10 @@ private:
         int bodyImgW = 0;
         int bodyImgH = 0;
         double bodyEchelle = 1.0;
+        int bodyPadX = 0;
+        int bodyPadY = 0;
+        double bodyMapScaleX = 1.0;
+        double bodyMapScaleY = 1.0;
         cv::Rect bodyRoiOffset;
         std::vector<cv::Rect> latestPersonnes;
         double latestBodyMs = 0.0;
@@ -642,14 +716,18 @@ private:
                 const int w = bodyImgW;
                 const int h = bodyImgH;
                 const double sc = bodyEchelle;
+                const int px = bodyPadX;
+                const int py = bodyPadY;
+                const double msx = bodyMapScaleX;
+                const double msy = bodyMapScaleY;
                 const cv::Rect roiOff = bodyRoiOffset;
                 lk.unlock();
 
                 const auto ts0 = std::chrono::steady_clock::now();
 #ifdef HAVE_ONNXRUNTIME
-                auto objs = yoloBody->detecteBlob(bodyBlobBuf.data(), bodyBlobBuf.size(), w, h, sc);
+                auto objs = yoloBody->detecteBlob(bodyBlobBuf.data(), bodyBlobBuf.size(), w, h, sc, px, py);
 #else
-                (void)w; (void)h; (void)sc;
+                (void)w; (void)h; (void)sc; (void)px; (void)py;
                 std::vector<Objet> objs;
 #endif
                 const auto ts1 = std::chrono::steady_clock::now();
@@ -659,9 +737,12 @@ private:
                 rects.reserve(objs.size());
                 for (const auto &o : objs) {
                     if (o.type == KindObjet::Personne) {
-                        cv::Rect r = o.rectangle;
-                        r.x += roiOff.x;
-                        r.y += roiOff.y;
+                        cv::Rect r(
+                            int(std::round(o.rectangle.x * msx)) + roiOff.x,
+                            int(std::round(o.rectangle.y * msy)) + roiOff.y,
+                            int(std::round(o.rectangle.width * msx)),
+                            int(std::round(o.rectangle.height * msy))
+                        );
                         rects.push_back(r);
                     }
                 }
@@ -680,7 +761,16 @@ private:
         cv::Mat scratchRedim;
         cv::Mat scratchCarre;
         cv::Mat roiNv12Scratch;
+        cv::Mat fullNv12Small;
         cv::Mat frameInferBgr;
+
+        // Anti-clignotement visuel pour les tags ALLY / ENEMY (maintien kTagHoldMs ms en cas de miss isolé)
+        struct HeldTag {
+            cv::Rect rect;
+            std::chrono::steady_clock::time_point lastSeen;
+        };
+        std::vector<HeldTag> heldEnemyTags;
+        std::vector<HeldTag> heldAllyTags;
 
         uint64_t lastSeq = 0;
         double camFps = 0.0;
@@ -776,12 +866,19 @@ private:
             if (slot.data.empty() || frameW <= 0 || frameH <= 0) continue;
 
             cv::Rect roiRect(0, 0, frameW, frameH);
+            cv::Rect overlayZoneRect(0, 0, frameW, frameH);
+            if (frameW >= kModelSize && frameH >= kModelSize) {
+                overlayZoneRect = cv::Rect((frameW - kModelSize) / 2, (frameH - kModelSize) / 2, kModelSize, kModelSize);
+            }
+            double mapScaleX = 1.0;
+            double mapScaleY = 1.0;
             cv::Mat frameInfer;
             if (slot.isNv12) {
                 if (roiActif_ && frameW >= kModelSize && frameH >= kModelSize) {
                     const int rx1 = ((frameW - kModelSize) / 2) & ~1;
                     const int ry1 = ((frameH - kModelSize) / 2) & ~1;
                     roiRect = cv::Rect(rx1, ry1, kModelSize, kModelSize);
+                    overlayZoneRect = roiRect;
 
                     const int roiNvRows = kModelSize * 3 / 2;
                     if (roiNv12Scratch.rows != roiNvRows || roiNv12Scratch.cols != kModelSize) {
@@ -802,14 +899,33 @@ private:
                     cv::cvtColor(roiNv12Scratch, frameInferBgr, cv::COLOR_YUV2BGR_NV12);
                     frameInfer = frameInferBgr;
                 } else {
-                    cv::cvtColor(slot.data, frameInferBgr, cv::COLOR_YUV2BGR_NV12);
+                    // Mode FULL optimisé : redimensionne NV12 1080p -> 640x360 avant cvtColor (9x plus rapide, échelle 1:1 avec l'entraînement)
+                    const double s = double(kModelSize) / std::max(frameW, frameH);
+                    const int dstW = std::max(2, (int(std::round(frameW * s)) + 1) & ~1);
+                    const int dstH = std::max(2, (int(std::round(frameH * s)) + 1) & ~1);
+                    const int dstNvRows = dstH * 3 / 2;
+                    if (fullNv12Small.rows != dstNvRows || fullNv12Small.cols != dstW) {
+                        fullNv12Small.create(dstNvRows, dstW, CV_8UC1);
+                    }
+                    const cv::Mat ySrc(frameH, frameW, CV_8UC1, const_cast<uint8_t *>(slot.data.data));
+                    const cv::Mat uvSrc(frameH / 2, frameW / 2, CV_8UC2,
+                                        const_cast<uint8_t *>(slot.data.data) + static_cast<size_t>(frameW) * static_cast<size_t>(frameH));
+                    cv::Mat yDst = fullNv12Small(cv::Rect(0, 0, dstW, dstH));
+                    cv::Mat uvDst(dstH / 2, dstW / 2, CV_8UC2,
+                                  fullNv12Small.data + static_cast<size_t>(dstW) * static_cast<size_t>(dstH));
+                    cv::resize(ySrc, yDst, cv::Size(dstW, dstH), 0, 0, cv::INTER_LINEAR);
+                    cv::resize(uvSrc, uvDst, cv::Size(dstW / 2, dstH / 2), 0, 0, cv::INTER_LINEAR);
+                    cv::cvtColor(fullNv12Small, frameInferBgr, cv::COLOR_YUV2BGR_NV12);
                     frameInfer = frameInferBgr;
+                    mapScaleX = double(frameW) / double(dstW);
+                    mapScaleY = double(frameH) / double(dstH);
                 }
             } else {
                 if (roiActif_ && frameW >= kModelSize && frameH >= kModelSize) {
                     const int rx1 = (frameW - kModelSize) / 2;
                     const int ry1 = (frameH - kModelSize) / 2;
                     roiRect = cv::Rect(rx1, ry1, kModelSize, kModelSize);
+                    overlayZoneRect = roiRect;
                     frameInfer = slot.data(roiRect);
                 } else {
                     frameInfer = slot.data;
@@ -823,6 +939,8 @@ private:
 
             const auto t0 = std::chrono::steady_clock::now();
             double echelle = 1.0;
+            int padX = 0;
+            int padY = 0;
             std::vector<cv::Rect> personnes;
             std::vector<Objet> objetsTag;
             double bodyMs = 0.0;
@@ -830,17 +948,17 @@ private:
             const bool asyncMode = bodyAsync_.load();
 
 #ifdef HAVE_ONNXRUNTIME
-            Yolo::prepareBlob(frameInfer, kModelSize, sharedBlobMat, scratchRedim, scratchCarre, echelle);
+            Yolo::prepareBlob(frameInfer, kModelSize, sharedBlobMat, scratchRedim, scratchCarre, echelle, padX, padY);
             const float *blobPtr = sharedBlobMat.ptr<float>();
             const size_t blobElems = sharedBlobMat.total();
 
             if (!asyncMode) {
                 const auto tb0 = std::chrono::steady_clock::now();
                 const auto objsB = yoloBody->detecteBlob(blobPtr, blobElems,
-                                                         frameInfer.cols, frameInfer.rows, echelle);
+                                                         frameInfer.cols, frameInfer.rows, echelle, padX, padY);
                 const auto tb1 = std::chrono::steady_clock::now();
                 objetsTag = yoloTag->detecteBlob(blobPtr, blobElems,
-                                                 frameInfer.cols, frameInfer.rows, echelle);
+                                                 frameInfer.cols, frameInfer.rows, echelle, padX, padY);
                 const auto tb2 = std::chrono::steady_clock::now();
 
                 bodyMs = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
@@ -848,9 +966,12 @@ private:
                 personnes.reserve(objsB.size());
                 for (const auto &o : objsB) {
                     if (o.type == KindObjet::Personne) {
-                        cv::Rect r = o.rectangle;
-                        r.x += roiRect.x;
-                        r.y += roiRect.y;
+                        cv::Rect r(
+                            int(std::round(o.rectangle.x * mapScaleX)) + roiRect.x,
+                            int(std::round(o.rectangle.y * mapScaleY)) + roiRect.y,
+                            int(std::round(o.rectangle.width * mapScaleX)),
+                            int(std::round(o.rectangle.height * mapScaleY))
+                        );
                         personnes.push_back(r);
                     }
                 }
@@ -863,6 +984,10 @@ private:
                         bodyImgW = frameInfer.cols;
                         bodyImgH = frameInfer.rows;
                         bodyEchelle = echelle;
+                        bodyPadX = padX;
+                        bodyPadY = padY;
+                        bodyMapScaleX = mapScaleX;
+                        bodyMapScaleY = mapScaleY;
                         bodyRoiOffset = roiRect;
                         bodyBusy = true;
                         bodyDone = false;
@@ -876,7 +1001,7 @@ private:
 
                 const auto tt0 = std::chrono::steady_clock::now();
                 objetsTag = yoloTag->detecteBlob(blobPtr, blobElems,
-                                                 frameInfer.cols, frameInfer.rows, echelle);
+                                                 frameInfer.cols, frameInfer.rows, echelle, padX, padY);
                 const auto tt1 = std::chrono::steady_clock::now();
                 tagMs = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
 
@@ -896,9 +1021,12 @@ private:
             tagMs = std::chrono::duration<double, std::milli>(tb2 - tb1).count();
             for (const auto &obj : objetsBody) {
                 if (obj.type == KindObjet::Personne) {
-                    cv::Rect r = obj.rectangle;
-                    r.x += roiRect.x;
-                    r.y += roiRect.y;
+                    cv::Rect r(
+                        int(std::round(obj.rectangle.x * mapScaleX)) + roiRect.x,
+                        int(std::round(obj.rectangle.y * mapScaleY)) + roiRect.y,
+                        int(std::round(obj.rectangle.width * mapScaleX)),
+                        int(std::round(obj.rectangle.height * mapScaleY))
+                    );
                     personnes.push_back(r);
                 }
             }
@@ -914,8 +1042,12 @@ private:
             tagsEnnemis.reserve(objetsTag.size());
 
             for (auto obj : objetsTag) {
-                obj.rectangle.x += roiRect.x;
-                obj.rectangle.y += roiRect.y;
+                obj.rectangle = cv::Rect(
+                    int(std::round(obj.rectangle.x * mapScaleX)) + roiRect.x,
+                    int(std::round(obj.rectangle.y * mapScaleY)) + roiRect.y,
+                    int(std::round(obj.rectangle.width * mapScaleX)),
+                    int(std::round(obj.rectangle.height * mapScaleY))
+                );
                 if (obj.type == KindObjet::TagEnnemi) {
                     tagsRects.push_back(obj.rectangle);
                     tagsEnnemis.push_back(obj);
@@ -924,15 +1056,57 @@ private:
                 }
             }
 
+            // Met à jour la persistance anti-clignotement (kTagHoldMs ms) pour des badges ALLY/ENEMY stables
+            auto updateHeld = [&](std::vector<HeldTag> &held, const std::vector<cv::Rect> &fresh) {
+                for (const auto &r : fresh) {
+                    const double rcx = r.x + r.width * 0.5;
+                    const double rcy = r.y + r.height * 0.5;
+                    HeldTag *best = nullptr;
+                    double bestD = 90.0;
+                    for (auto &h : held) {
+                        const double hcx = h.rect.x + h.rect.width * 0.5;
+                        const double hcy = h.rect.y + h.rect.height * 0.5;
+                        const double d = std::hypot(rcx - hcx, rcy - hcy);
+                        if (d < bestD) {
+                            bestD = d;
+                            best = &h;
+                        }
+                    }
+                    if (best) {
+                        best->rect = r;
+                        best->lastSeen = tEnd;
+                    } else {
+                        held.push_back({r, tEnd});
+                    }
+                }
+                held.erase(std::remove_if(held.begin(), held.end(), [&](const HeldTag &h) {
+                               return std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.lastSeen).count() > kTagHoldMs;
+                           }),
+                           held.end());
+            };
+            updateHeld(heldEnemyTags, tagsRects);
+            updateHeld(heldAllyTags, tagsAlliesRects);
+
+            std::vector<cv::Rect> displayEnemyTags;
+            displayEnemyTags.reserve(heldEnemyTags.size());
+            for (const auto &h : heldEnemyTags) displayEnemyTags.push_back(h.rect);
+
+            std::vector<cv::Rect> displayAllyTags;
+            displayAllyTags.reserve(heldAllyTags.size());
+            for (const auto &h : heldAllyTags) displayAllyTags.push_back(h.rect);
+
             // Association exacte de test_model_on_elgato.py :
             // seuls les tags ennemis (cls == 1) associés à un corps sont ciblés, visée torse à RATIO_VISEE_Y = 0.42
             std::vector<Cible> cibles;
+            std::vector<cv::Rect> corpsEnnemis;
+            std::vector<cv::Rect> corpsAllies;
             cibles.reserve(tagsEnnemis.size());
+            corpsEnnemis.reserve(tagsEnnemis.size());
+            corpsAllies.reserve(tagsAlliesRects.size());
 
-            for (const auto &t : tagsEnnemis) {
-                const double tCx = t.rectangle.x + t.rectangle.width * 0.5;
-                const double tY2 = t.rectangle.y + t.rectangle.height;
-
+            auto findAssociatedBody = [&](const cv::Rect &tagRect) -> const cv::Rect * {
+                const double tCx = tagRect.x + tagRect.width * 0.5;
+                const double tY2 = tagRect.y + tagRect.height;
                 const cv::Rect *bestBody = nullptr;
                 double bestD = 1e18;
                 for (const auto &p : personnes) {
@@ -946,11 +1120,20 @@ private:
                         }
                     }
                 }
+                return bestBody;
+            };
 
-                if (bestBody) {
+            for (const auto &t : displayEnemyTags) {
+                if (const cv::Rect *bestBody = findAssociatedBody(t)) {
                     const double pcx = bestBody->x + bestBody->width * 0.5;
                     const double pcy = bestBody->y + bestBody->height * kRatioViseeY;
                     cibles.push_back({pcx, pcy, true});
+                    corpsEnnemis.push_back(*bestBody);
+                }
+            }
+            for (const auto &a : displayAllyTags) {
+                if (const cv::Rect *bestBody = findAssociatedBody(a)) {
+                    corpsAllies.push_back(*bestBody);
                 }
             }
 
@@ -1054,18 +1237,19 @@ private:
                                            : QString();
 
             const QString msg = QString(
-                "T2:%1(%2) | %3(%4) | YOLO:%5 DISP:%6 CAM:%7 (tot:%8ms) | P:%9 E:%10 A:%11 C:%12 | rx:%13 ry:%14%15")
+                "T2:%1(%2) | %3(%4/%5) | YOLO:%6 DISP:%7 CAM:%8 (tot:%9ms) | P:%10 E:%11 A:%12 C:%13 | rx:%14 ry:%15%16")
                 .arg(t2.isOpen() ? "OK" : "OFF")
                 .arg(written)
                 .arg(QString::fromStdString(yoloBody->providerName()))
                 .arg(asyncMode ? "ASYNC" : "SEQ")
+                .arg(roiActif_.load() ? "ROI" : "FULL")
                 .arg(fps, 0, 'f', 0)
                 .arg(dispFps_.load(), 0, 'f', 0)
                 .arg(camFps, 0, 'f', 0)
                 .arg(totalMs, 0, 'f', 1)
                 .arg(personnes.size())
-                .arg(tagsEnnemis.size())
-                .arg(tagsAlliesRects.size())
+                .arg(displayEnemyTags.size())
+                .arg(displayAllyTags.size())
                 .arg(cibles.size())
                 .arg(sentRx, 0, 'f', 1)
                 .arg(sentRy, 0, 'f', 1)
@@ -1073,10 +1257,12 @@ private:
 
             {
                 std::lock_guard<std::mutex> verrou(mutex_);
-                roiRectRecu_ = roiActif_ ? roiRect : cv::Rect();
+                roiRectRecu_ = overlayZoneRect;
                 personnesRecues_ = std::move(personnes);
-                tagsAlliesRecus_ = std::move(tagsAlliesRects);
-                tagsRecus_ = std::move(tagsRects);
+                corpsAlliesRecus_ = std::move(corpsAllies);
+                corpsEnnemisRecus_ = std::move(corpsEnnemis);
+                tagsAlliesRecus_ = std::move(displayAllyTags);
+                tagsRecus_ = std::move(displayEnemyTags);
                 ciblesRecues_ = std::move(cibles);
                 hasPredRecu_ = hasPred;
                 predXRecu_ = predX;
@@ -1111,11 +1297,15 @@ private:
     std::atomic<int> pendingH_{720};
     std::atomic<bool> resizeDirty_{false};
     std::atomic<bool> showHud_{true};
+    std::atomic<bool> showOverlays_{true};
+    std::atomic<bool> overlayDirty_{false};
     std::atomic<bool> vsync_{true}; // VSync matérielle sur 165 Hz par défaut (touche V pour DirectFlip/VRR sans VSync)
 
-    // Texture HUD rendue à 10 Hz sur le thread Qt
+    // Texture HUD rendue à 10 Hz sur le thread Qt + badges statiques ALLY/ENEMY
     std::mutex hudMutex_;
     QImage hudImg_;
+    QImage badgeAllyImg_;
+    QImage badgeEnemyImg_;
     QString lastHudText_;
     std::atomic<bool> hudDirty_{false};
 
@@ -1138,7 +1328,7 @@ private:
     uint64_t capSeq_ = 0;
     double capFps_ = 0.0;
     std::atomic<bool> capError_{false};
-    std::atomic<bool> roiActif_{true};
+    std::atomic<bool> roiActif_{false}; // FULL par défaut : échelle 1:1 avec l'entraînement de best.onnx (Z pour ROI 640)
     std::atomic<bool> bodyAsync_{false}; // SEQ par défaut : évite la sérialisation Stream 0 entre 2 threads CUDA
     std::atomic<int64_t> testRotateUntilMs_{0}; // Fin du test rotation droite touche T (steady_clock ms)
 
@@ -1146,6 +1336,8 @@ private:
     std::mutex mutex_;
     cv::Rect roiRectRecu_;
     std::vector<cv::Rect> personnesRecues_;
+    std::vector<cv::Rect> corpsAlliesRecus_;
+    std::vector<cv::Rect> corpsEnnemisRecus_;
     std::vector<cv::Rect> tagsAlliesRecus_;
     std::vector<cv::Rect> tagsRecus_;
     std::vector<Cible> ciblesRecues_;

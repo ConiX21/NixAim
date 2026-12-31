@@ -166,26 +166,36 @@ public:
 
     const std::string &providerName() const { return provider_; }
 
-    // Prépare un blob NCHW RGB float32 [0..1] via OpenCV SIMD (AVX2 + multithread, ~0.5 ms)
+    // Prépare un blob NCHW RGB float32 [0..1] avec letterbox centré identique à Ultralytics
     static void prepareBlob(const cv::Mat &image,
                             int taille,
                             cv::Mat &outBlobMat,
                             cv::Mat &scratchRedim,
                             cv::Mat &scratchCarre,
-                            double &outEchelle) {
+                            double &outEchelle,
+                            int &outPadX,
+                            int &outPadY) {
         outEchelle = 1.0;
+        outPadX = 0;
+        outPadY = 0;
         const cv::Mat *srcImg = &image;
         if (image.cols != taille || image.rows != taille) {
             outEchelle = double(taille) / std::max(image.cols, image.rows);
             const int newW = std::max(1, int(std::round(image.cols * outEchelle)));
             const int newH = std::max(1, int(std::round(image.rows * outEchelle)));
+            outPadX = (taille - newW) / 2;
+            outPadY = (taille - newH) / 2;
 
             if (scratchCarre.rows != taille || scratchCarre.cols != taille) {
                 scratchCarre.create(taille, taille, CV_8UC3);
             }
             scratchCarre.setTo(cv::Scalar(114, 114, 114));
-            cv::resize(image, scratchRedim, cv::Size(newW, newH));
-            scratchRedim.copyTo(scratchCarre(cv::Rect(0, 0, newW, newH)));
+            if (newW == image.cols && newH == image.rows) {
+                image.copyTo(scratchCarre(cv::Rect(outPadX, outPadY, newW, newH)));
+            } else {
+                cv::resize(image, scratchRedim, cv::Size(newW, newH));
+                scratchRedim.copyTo(scratchCarre(cv::Rect(outPadX, outPadY, newW, newH)));
+            }
             srcImg = &scratchCarre;
         }
 
@@ -205,23 +215,25 @@ public:
         if (image.empty()) return {};
 #ifdef HAVE_ONNXRUNTIME
         double echelle = 1.0;
-        prepareBlob(image, taille, blobScratch_, redim_, carre_, echelle);
-        return detecteBlob(blobScratch_.ptr<float>(), blobScratch_.total(), image.cols, image.rows, echelle);
+        int padX = 0, padY = 0;
+        prepareBlob(image, taille, blobScratch_, redim_, carre_, echelle, padX, padY);
+        return detecteBlob(blobScratch_.ptr<float>(), blobScratch_.total(), image.cols, image.rows, echelle, padX, padY);
 #else
         double echelle = 1.0;
-        prepareBlob(image, taille, blob_, redim_, carre_, echelle);
+        int padX = 0, padY = 0;
+        prepareBlob(image, taille, blob_, redim_, carre_, echelle, padX, padY);
         reseau_.setInput(blob_);
         cv::Mat sortie = reseau_.forward();
         std::vector<int64_t> outShape;
         outShape.reserve(sortie.dims);
         for (int d = 0; d < sortie.dims; ++d) outShape.push_back(sortie.size[d]);
-        return postProcess(sortie.ptr<float>(), outShape, image.cols, image.rows, echelle);
+        return postProcess(sortie.ptr<float>(), outShape, image.cols, image.rows, echelle, padX, padY);
 #endif
     }
 
 #ifdef HAVE_ONNXRUNTIME
     // Inférence thread-safe à partir d'un blob NCHW partagé (lecture seule, avec IoBinding pré-alloué)
-    std::vector<Objet> detecteBlob(const float *nchwData, size_t nchwSize, int imgW, int imgH, double echelle) {
+    std::vector<Objet> detecteBlob(const float *nchwData, size_t nchwSize, int imgW, int imgH, double echelle, int padX = 0, int padY = 0) {
         if (!nchwData || nchwSize == 0) return {};
 
         Ort::Value inputTensor = Ort::Value::CreateTensor<float>(
@@ -235,7 +247,7 @@ public:
         if (useIoBinding_) {
             ioBinding_->BindInput(inputName_.c_str(), inputTensor);
             session_->Run(Ort::RunOptions{nullptr}, *ioBinding_);
-            return postProcess(outputBuffer_.data(), outputShape_, imgW, imgH, echelle);
+            return postProcess(outputBuffer_.data(), outputShape_, imgW, imgH, echelle, padX, padY);
         }
 
         const char *inNames[] = {inputName_.c_str()};
@@ -245,7 +257,7 @@ public:
         const auto &outTensor = outputs[0];
         const auto outShape = outTensor.GetTensorTypeAndShapeInfo().GetShape();
         const float *outData = outTensor.GetTensorData<float>();
-        return postProcess(outData, outShape, imgW, imgH, echelle);
+        return postProcess(outData, outShape, imgW, imgH, echelle, padX, padY);
     }
 #endif
 
@@ -254,7 +266,9 @@ private:
                                    const std::vector<int64_t> &outShape,
                                    int imgW,
                                    int imgH,
-                                   double echelle) {
+                                   double echelle,
+                                   int padX,
+                                   int padY) {
         if (!shapeLogged_) {
             shapeLogged_ = true;
             std::cerr << "[YOLO] " << nomModele_ << " (" << provider_ << ") output shape: [";
@@ -299,8 +313,8 @@ private:
                     y2 *= taille;
                 }
 
-                const int rx = int(std::round(x1 / echelle));
-                const int ry = int(std::round(y1 / echelle));
+                const int rx = int(std::round((x1 - padX) / echelle));
+                const int ry = int(std::round((y1 - padY) / echelle));
                 const int rw = int(std::round((x2 - x1) / echelle));
                 const int rh = int(std::round((y2 - y1) / echelle));
                 const cv::Rect box = cv::Rect(rx, ry, rw, rh) & imgBounds;
@@ -348,8 +362,8 @@ private:
                 }
                 if (bestCls < 0) continue;
 
-                const double cx = xRow[i] / echelle;
-                const double cy = yRow[i] / echelle;
+                const double cx = (xRow[i] - padX) / echelle;
+                const double cy = (yRow[i] - padY) / echelle;
                 const double w  = wRow[i] / echelle;
                 const double h  = hRow[i] / echelle;
 
@@ -383,8 +397,8 @@ private:
                 const int clsId = int(bestPtr - clsPtr);
                 if (clsId != classePersonne && clsId != classeTagAllie && clsId != classeTagEnnemi) continue;
 
-                const double cx = v[0] / echelle;
-                const double cy = v[1] / echelle;
+                const double cx = (v[0] - padX) / echelle;
+                const double cy = (v[1] - padY) / echelle;
                 const double w  = v[2] / echelle;
                 const double h  = v[3] / echelle;
 
