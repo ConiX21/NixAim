@@ -1,0 +1,1105 @@
+#include <QApplication>
+#include <QElapsedTimer>
+#include <QFont>
+#include <QGuiApplication>
+#include <QImage>
+#include <QKeyEvent>
+#include <QPainter>
+#include <QResizeEvent>
+#include <QScreen>
+#include <QShowEvent>
+#include <QString>
+#include <QTimer>
+#include <QWidget>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <opencv2/opencv.hpp>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "titan_hid.hpp"
+#include "yolo.hpp"
+#ifdef _WIN32
+#include "d3d11_renderer.hpp"
+#include "elgato_mf.hpp"
+#include <mmsystem.h>
+#endif
+
+#ifndef MODEL_BODY
+#define MODEL_BODY "C:/projects/Robot IA Vision/yolo26n.onnx"
+#endif
+
+#ifndef MODEL_TAG
+#define MODEL_TAG "C:/projects/Robot IA Vision/runs/detect/train-2/weights/best.onnx"
+#endif
+
+namespace {
+
+struct Cible {
+    double x;
+    double y;
+    bool isEnemyTag;
+};
+
+struct FrameSlot {
+    cv::Mat data;     // NV12 (height*3/2 x width, CV_8UC1) ou BGR (height x width, CV_8UC3)
+    int width = 0;
+    int height = 0;
+    bool isNv12 = false;
+    uint64_t seq = 0;
+};
+
+constexpr int kModelSize       = 640; // ROI centrale 640x640 (zéro resize)
+constexpr int kTitanIndex      = 0;
+
+// Paramètres alignés sur test_model_on_elgato.py
+constexpr float kConfBody      = 0.40f;
+constexpr float kConfNametag   = 0.40f;
+constexpr int kAssocMaxDx      = 200;
+constexpr int kAssocMaxDy      = 300;
+constexpr double kRatioViseeY  = 0.42;
+constexpr double kMaxStick     = 60.0;
+constexpr double kSmoothStick  = 0.55;
+constexpr double kDeltaT       = 0.050;
+constexpr double kVelLissage   = 0.60;
+constexpr double kVelMaxPxS    = 1000.0;
+constexpr double kVelDeadzone  = 60.0;
+
+#ifdef _WIN32
+inline void addRectLines(std::vector<D3DLineVertex> &out,
+                         const cv::Rect &rc,
+                         int imgW,
+                         int imgH,
+                         float r,
+                         float g,
+                         float b,
+                         float a) {
+    if (imgW <= 0 || imgH <= 0 || rc.width <= 0 || rc.height <= 0) return;
+    const float x1 = (2.0f * float(rc.x) / float(imgW)) - 1.0f;
+    const float x2 = (2.0f * float(rc.x + rc.width) / float(imgW)) - 1.0f;
+    const float y1 = 1.0f - (2.0f * float(rc.y) / float(imgH));
+    const float y2 = 1.0f - (2.0f * float(rc.y + rc.height) / float(imgH));
+    out.push_back({x1, y1, r, g, b, a}); out.push_back({x2, y1, r, g, b, a});
+    out.push_back({x2, y1, r, g, b, a}); out.push_back({x2, y2, r, g, b, a});
+    out.push_back({x2, y2, r, g, b, a}); out.push_back({x1, y2, r, g, b, a});
+    out.push_back({x1, y2, r, g, b, a}); out.push_back({x1, y1, r, g, b, a});
+}
+
+inline void addCircleLines(std::vector<D3DLineVertex> &out,
+                           double cx,
+                           double cy,
+                           double radiusPx,
+                           int imgW,
+                           int imgH,
+                           float r,
+                           float g,
+                           float b,
+                           float a) {
+    if (imgW <= 0 || imgH <= 0) return;
+    constexpr int kSegs = 20;
+    constexpr double kTwoPi = 6.283185307179586;
+    for (int i = 0; i < kSegs; ++i) {
+        const double a0 = kTwoPi * i / kSegs;
+        const double a1 = kTwoPi * (i + 1) / kSegs;
+        const float px0 = float(cx + std::cos(a0) * radiusPx);
+        const float py0 = float(cy + std::sin(a0) * radiusPx);
+        const float px1 = float(cx + std::cos(a1) * radiusPx);
+        const float py1 = float(cy + std::sin(a1) * radiusPx);
+        const float x0 = (2.0f * px0 / float(imgW)) - 1.0f;
+        const float y0 = 1.0f - (2.0f * py0 / float(imgH));
+        const float x1 = (2.0f * px1 / float(imgW)) - 1.0f;
+        const float y1 = 1.0f - (2.0f * py1 / float(imgH));
+        out.push_back({x0, y0, r, g, b, a});
+        out.push_back({x1, y1, r, g, b, a});
+    }
+}
+#endif
+
+} // namespace
+
+class Fenetre : public QWidget {
+public:
+    Fenetre(int camIndex, int titanIndex, int gpuIndex)
+        : camIndex_(camIndex), titanIndex_(titanIndex), gpuIndex_(gpuIndex) {
+        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, V=VRR/VSync, H=HUD, B=Async/Seq, R=ROI, Q=quitter)");
+        resize(1280, 720);
+
+#ifdef _WIN32
+        setAttribute(Qt::WA_PaintOnScreen, true);
+        setAttribute(Qt::WA_NativeWindow, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setAttribute(Qt::WA_OpaquePaintEvent, true);
+#endif
+
+        statusRecu_ = "Initialisation TensorRT FP16 / CUDA...";
+
+        if (QScreen *scr = QGuiApplication::primaryScreen()) {
+            std::cerr << "[Display] Ecran principal: " << scr->size().width() << "x"
+                      << scr->size().height() << " @ " << scr->refreshRate() << " Hz\n";
+        }
+
+        // Rafraîchit la texture HUD (1280x28) sur le thread Qt à 10 Hz seulement (zéro coût CPU/GPU)
+        auto *hudTimer = new QTimer(this);
+        QObject::connect(hudTimer, &QTimer::timeout, this, [this]() { refreshHudTexture(); });
+        hudTimer->start(100);
+
+        lecteur_ = std::thread([this] { workerLoop(); });
+    }
+
+    ~Fenetre() override {
+        continuer_ = false;
+        capCv_.notify_all();
+        dispCv_.notify_all();
+        if (renderThread_.joinable()) {
+            renderThread_.join();
+        }
+        if (lecteur_.joinable()) {
+            lecteur_.join();
+        }
+        if (captureThread_.joinable()) {
+            captureThread_.join();
+        }
+    }
+
+#ifdef _WIN32
+    QPaintEngine *paintEngine() const override { return nullptr; }
+#endif
+
+protected:
+    void showEvent(QShowEvent *e) override {
+        QWidget::showEvent(e);
+#ifdef _WIN32
+        if (!renderStarted_) {
+            renderStarted_ = true;
+            hwnd_ = reinterpret_cast<HWND>(winId());
+            const qreal dpr = devicePixelRatioF();
+            pendingW_ = std::max(1, int(std::round(width() * dpr)));
+            pendingH_ = std::max(1, int(std::round(height() * dpr)));
+            refreshHudTexture();
+            renderThread_ = std::thread([this] { renderLoop(); });
+        }
+#endif
+    }
+
+    void resizeEvent(QResizeEvent *e) override {
+        QWidget::resizeEvent(e);
+        const qreal dpr = devicePixelRatioF();
+        pendingW_ = std::max(1, int(std::round(width() * dpr)));
+        pendingH_ = std::max(1, int(std::round(height() * dpr)));
+        resizeDirty_ = true;
+        dispCv_.notify_one();
+    }
+
+    void paintEvent(QPaintEvent *) override {
+        // Tout le rendu est géré par renderThread_ en Direct3D 11 natif
+        dispCv_.notify_one();
+    }
+
+    void keyPressEvent(QKeyEvent *e) override {
+        switch (e->key()) {
+        case Qt::Key_Q:
+        case Qt::Key_Escape:
+            close();
+            break;
+        case Qt::Key_F:
+            isFullScreen() ? showNormal() : showFullScreen();
+            break;
+        case Qt::Key_H:
+            showHud_ = !showHud_;
+            dispCv_.notify_one();
+            break;
+        case Qt::Key_V:
+            vsync_ = !vsync_;
+            dispCv_.notify_one();
+            break;
+        case Qt::Key_R:
+            roiActif_ = !roiActif_;
+            break;
+        case Qt::Key_B:
+            bodyAsync_ = !bodyAsync_;
+            break;
+        default:
+            QWidget::keyPressEvent(e);
+        }
+    }
+
+private:
+    void refreshHudTexture() {
+        QString text;
+        {
+            std::lock_guard<std::mutex> verrou(mutex_);
+            text = statusRecu_;
+        }
+        const QString full = text + (vsync_.load() ? " | VSync" : " | DirectFlip/VRR");
+        if (full == lastHudText_) return;
+        lastHudText_ = full;
+
+        const int w = 1280;
+        const int h = 28;
+        QImage img(w, h, QImage::Format_ARGB32);
+        img.fill(QColor(12, 12, 12, 185));
+        QPainter p(&img);
+        p.setPen(Qt::white);
+        QFont font("Consolas");
+        font.setPixelSize(13);
+        p.setFont(font);
+        p.drawText(QRect(10, 0, w - 20, h), Qt::AlignVCenter | Qt::AlignLeft, full);
+        p.end();
+
+        {
+            std::lock_guard<std::mutex> lk(hudMutex_);
+            hudImg_ = std::move(img);
+            hudDirty_ = true;
+        }
+        dispCv_.notify_one();
+    }
+
+    void annonce(const QString &msg) {
+        std::lock_guard<std::mutex> verrou(mutex_);
+        statusRecu_ = msg;
+    }
+
+    int pickFreeSlot() const {
+        for (int i = 0; i < kRingSize; ++i) {
+            if (i != latestIdx_ && i != dispSlot_ && i != workerSlot_) {
+                return i;
+            }
+        }
+        for (int i = 0; i < kRingSize; ++i) {
+            if (i != dispSlot_ && i != workerSlot_) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+#ifdef _WIN32
+    // Thread dédié Direct3D 11 Flip-Model : rendu natif 120 FPS (sur AMD Radeon iGPU si dispo) sans jamais toucher au thread Qt ni à la RTX 3070
+    void renderLoop() {
+        D3D11Renderer renderer;
+        if (!renderer.init(hwnd_, pendingW_.load(), pendingH_.load(), gpuIndex_)) {
+            std::cerr << "[D3D11] Echec initialisation Direct3D 11.\n";
+            return;
+        }
+
+        std::vector<D3DLineVertex> lineVerts;
+        lineVerts.reserve(1024);
+        uint64_t lastDispSeq = 0;
+        int dispCount = 0;
+        double lastRenderMs = 0.0;
+        auto lastLog = std::chrono::steady_clock::now();
+
+        while (continuer_) {
+            int slotIdx = -1;
+            bool newVideo = false;
+            bool needRedraw = false;
+
+            // Ne présente QUE lorsqu'une nouvelle frame vidéo (ou resize/HUD) arrive — jamais de double Present() !
+            {
+                std::unique_lock<std::mutex> lk(dispMutex_);
+                dispCv_.wait_for(lk, std::chrono::milliseconds(16), [&]() {
+                    return !continuer_ || resizeDirty_.load() || hudDirty_.load() ||
+                           dispNotifySeq_.load() != lastDispSeq;
+                });
+            }
+            if (!continuer_) break;
+
+            if (resizeDirty_.exchange(false)) {
+                renderer.resize(pendingW_.load(), pendingH_.load());
+                needRedraw = true;
+            }
+
+            if (hudDirty_.exchange(false)) {
+                QImage localHud;
+                {
+                    std::lock_guard<std::mutex> lk(hudMutex_);
+                    localHud = hudImg_;
+                }
+                if (!localHud.isNull()) {
+                    renderer.uploadHudBgra(localHud.constBits(), localHud.width(), localHud.height(),
+                                           static_cast<int>(localHud.bytesPerLine()));
+                    needRedraw = true;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(capMutex_);
+                if (latestIdx_ >= 0) {
+                    if (ring_[latestIdx_].seq != lastDispSeq) {
+                        dispSlot_ = latestIdx_;
+                        lastDispSeq = ring_[dispSlot_].seq;
+                        newVideo = true;
+                        needRedraw = true;
+                    }
+                    slotIdx = dispSlot_;
+                }
+            }
+
+            int vidW = 0, vidH = 0;
+            if (slotIdx >= 0) {
+                const FrameSlot &slot = ring_[slotIdx];
+                vidW = slot.width;
+                vidH = slot.height;
+                if (newVideo && !slot.data.empty() && vidW > 0 && vidH > 0) {
+                    if (slot.isNv12) {
+                        renderer.uploadNv12(slot.data.data, vidW, vidH);
+                    } else {
+                        renderer.uploadBgr(slot.data.data, vidW, vidH, static_cast<int>(slot.data.step));
+                    }
+                }
+            }
+
+            if (!needRedraw) continue;
+
+            // Construit les lignes GPU (ROI + boîtes + cibles)
+            lineVerts.clear();
+            if (vidW > 0 && vidH > 0) {
+                std::lock_guard<std::mutex> verrou(mutex_);
+                if (roiRectRecu_.width > 0 && roiRectRecu_.height > 0) {
+                    addRectLines(lineVerts, roiRectRecu_, vidW, vidH, 0.0f, 0.85f, 0.0f, 0.7f);
+                }
+                for (const auto &r : personnesRecues_) {
+                    addRectLines(lineVerts, r, vidW, vidH, 0.45f, 0.45f, 0.45f, 0.85f);
+                }
+                for (const auto &a : tagsAlliesRecus_) {
+                    addRectLines(lineVerts, a, vidW, vidH, 0.0f, 0.70f, 1.0f, 1.0f);
+                }
+                for (const auto &t : tagsRecus_) {
+                    addRectLines(lineVerts, t, vidW, vidH, 1.0f, 0.1f, 0.1f, 1.0f);
+                }
+                for (const auto &c : ciblesRecues_) {
+                    addCircleLines(lineVerts, c.x, c.y, 8.0, vidW, vidH, 0.0f, 1.0f, 0.0f, 1.0f);
+                    // Ligne de visée du centre vers la cible (comme test_model_on_elgato.py)
+                    const float x0 = 0.0f;
+                    const float y0 = 0.0f;
+                    const float x1 = (2.0f * float(c.x) / float(vidW)) - 1.0f;
+                    const float y1 = 1.0f - (2.0f * float(c.y) / float(vidH));
+                    lineVerts.push_back({x0, y0, 0.0f, 1.0f, 0.0f, 0.75f});
+                    lineVerts.push_back({x1, y1, 0.0f, 1.0f, 0.0f, 0.75f});
+                }
+                if (hasPredRecu_) {
+                    addCircleLines(lineVerts, predXRecu_, predYRecu_, 5.0, vidW, vidH, 0.0f, 1.0f, 1.0f, 1.0f);
+                }
+            }
+
+            const auto r0 = std::chrono::steady_clock::now();
+            renderer.renderAndPresent(lineVerts, showHud_.load(), vsync_.load());
+            const auto r1 = std::chrono::steady_clock::now();
+            lastRenderMs = std::chrono::duration<double, std::milli>(r1 - r0).count();
+
+            if (newVideo) ++dispCount;
+            const double logDt = std::chrono::duration<double>(r1 - lastLog).count();
+            if (logDt >= 1.0) {
+                const double exactDispFps = dispCount / logDt;
+                dispCount = 0;
+                lastLog = r1;
+                dispFps_.store(exactDispFps);
+                std::cerr << "[Perf] cam=" << int(std::round(capFpsAtomic_.load()))
+                          << " | disp=" << int(std::round(exactDispFps))
+                          << " (present=" << lastRenderMs << "ms)"
+                          << " | yolo=" << int(std::round(yoloFpsAtomic_.load()))
+                          << " | vsync=" << (vsync_.load() ? "ON" : "OFF") << "\n";
+            }
+        }
+
+        renderer.shutdown();
+    }
+#endif
+
+    // Thread dédié à la capture Elgato 4K S : MF ASYNC (IMFSourceReaderCallback -> 120.0 FPS constants !)
+    void captureLoop() {
+#ifdef _WIN32
+        ElgatoMfCapture mfCap;
+        auto camT0 = std::chrono::steady_clock::now();
+        int camCount = 0;
+        double camFps = 0.0;
+        bool firstLogged = false;
+
+        auto onSample = [&](const uint8_t *data, size_t sizeBytes, int w, int h, int stride, bool isNv12, const GUID &sub) {
+            if (!continuer_) return;
+            int writeIdx = 0;
+            {
+                std::lock_guard<std::mutex> lk(capMutex_);
+                writeIdx = pickFreeSlot();
+            }
+            FrameSlot &slot = ring_[writeIdx];
+            bool ok = false;
+
+            if (isNv12) {
+                const int expectedStride = (stride >= w) ? stride : w;
+                const int nv12Rows = h * 3 / 2;
+                const size_t needed = static_cast<size_t>(expectedStride) * static_cast<size_t>(nv12Rows);
+                if (sizeBytes >= needed) {
+                    if (slot.data.rows != nv12Rows || slot.data.cols != w || slot.data.type() != CV_8UC1) {
+                        slot.data.create(nv12Rows, w, CV_8UC1);
+                    }
+                    if (expectedStride == w) {
+                        std::memcpy(slot.data.data, data, static_cast<size_t>(w) * static_cast<size_t>(nv12Rows));
+                    } else {
+                        for (int y = 0; y < h; ++y) {
+                            std::memcpy(slot.data.ptr<uint8_t>(y), data + static_cast<size_t>(y) * expectedStride, static_cast<size_t>(w));
+                        }
+                        const uint8_t *uvSrc = data + static_cast<size_t>(expectedStride) * h;
+                        for (int y = 0; y < h / 2; ++y) {
+                            std::memcpy(slot.data.ptr<uint8_t>(h + y), uvSrc + static_cast<size_t>(y) * expectedStride, static_cast<size_t>(w));
+                        }
+                    }
+                    slot.width = w;
+                    slot.height = h;
+                    slot.isNv12 = true;
+                    ok = true;
+                }
+            } else if (IsEqualGUID(sub, MFVideoFormat_YUY2)) {
+                const int expectedStride = (stride >= w * 2) ? stride : w * 2;
+                if (sizeBytes >= static_cast<size_t>(expectedStride) * h) {
+                    cv::Mat yuy2(h, w, CV_8UC2, const_cast<uint8_t *>(data), static_cast<size_t>(expectedStride));
+                    cv::cvtColor(yuy2, slot.data, cv::COLOR_YUV2BGR_YUY2);
+                    slot.width = w;
+                    slot.height = h;
+                    slot.isNv12 = false;
+                    ok = !slot.data.empty();
+                }
+            } else if (IsEqualGUID(sub, MFVideoFormat_MJPG)) {
+                cv::Mat raw(1, static_cast<int>(sizeBytes), CV_8UC1, const_cast<uint8_t *>(data));
+                cv::imdecode(raw, cv::IMREAD_COLOR, &slot.data);
+                slot.width = slot.data.cols;
+                slot.height = slot.data.rows;
+                slot.isNv12 = false;
+                ok = !slot.data.empty();
+            }
+
+            if (!ok) return;
+
+            if (!firstLogged) {
+                firstLogged = true;
+                std::cerr << "[Capture] Premiere image MF ASYNC recue (" << slot.width << "x"
+                          << slot.height << ", " << (slot.isNv12 ? "NV12 brut GPU" : "BGR") << ")\n";
+            }
+
+            ++camCount;
+            const auto nowCam = std::chrono::steady_clock::now();
+            const double camDt = std::chrono::duration<double>(nowCam - camT0).count();
+            if (camDt >= 0.5) {
+                camFps = camCount / camDt;
+                camCount = 0;
+                camT0 = nowCam;
+            }
+
+            uint64_t newSeq = 0;
+            {
+                std::lock_guard<std::mutex> lk(capMutex_);
+                newSeq = ++capSeq_;
+                slot.seq = newSeq;
+                latestIdx_ = writeIdx;
+                capFps_ = camFps;
+            }
+            capFpsAtomic_.store(camFps);
+            dispNotifySeq_ = newSeq;
+            dispCv_.notify_one();
+            capCv_.notify_one();
+        };
+
+        if (mfCap.startAsync(camIndex_, 1920, 1080, 120, onSample)) {
+            while (continuer_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            mfCap.close();
+            return;
+        }
+        std::cerr << "[Capture] MF ASYNC indisponible, bascule sur DSHOW...\n";
+#endif
+
+        cv::VideoCapture cap;
+        if (!cap.open(camIndex_, cv::CAP_DSHOW)) {
+            capError_ = true;
+            return;
+        }
+        cap.set(cv::CAP_PROP_FRAME_WIDTH, 1920);
+        cap.set(cv::CAP_PROP_FRAME_HEIGHT, 1080);
+        cap.set(cv::CAP_PROP_FPS, 60);
+        cap.set(cv::CAP_PROP_BUFFERSIZE, 1);
+
+        QElapsedTimer camTimer;
+        camTimer.start();
+        double dshowFps = 0.0;
+
+        while (continuer_) {
+            int writeIdx = 0;
+            {
+                std::lock_guard<std::mutex> lk(capMutex_);
+                writeIdx = pickFreeSlot();
+            }
+            if (!cap.read(ring_[writeIdx].data) || ring_[writeIdx].data.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            ring_[writeIdx].width = ring_[writeIdx].data.cols;
+            ring_[writeIdx].height = ring_[writeIdx].data.rows;
+            ring_[writeIdx].isNv12 = false;
+            const double dt = camTimer.restart() / 1000.0;
+            if (dt > 0.0) {
+                dshowFps = (dshowFps == 0.0) ? (1.0 / dt) : (0.9 * dshowFps + 0.1 / dt);
+            }
+            uint64_t newSeq = 0;
+            {
+                std::lock_guard<std::mutex> lk(capMutex_);
+                newSeq = ++capSeq_;
+                ring_[writeIdx].seq = newSeq;
+                latestIdx_ = writeIdx;
+                capFps_ = dshowFps;
+            }
+            capFpsAtomic_.store(dshowFps);
+            dispNotifySeq_ = newSeq;
+            dispCv_.notify_one();
+            capCv_.notify_one();
+        }
+        cap.release();
+    }
+
+    // Thread dédié : inférence GPU (TensorRT FP16 sur RTX 3070) + envoi Titan Two HID
+    void workerLoop() {
+        annonce("Chargement / compilation TensorRT FP16 (patiente au 1er lancement)...");
+
+        std::unique_ptr<Yolo> yoloBody;
+        std::unique_ptr<Yolo> yoloTag;
+        try {
+            yoloBody = std::make_unique<Yolo>(MODEL_BODY, kModelSize);
+            yoloBody->seuil = kConfBody;
+            yoloBody->classePersonne = 0;
+            yoloBody->classeTagAllie = -1;
+            yoloBody->classeTagEnnemi = -1;
+
+            yoloTag = std::make_unique<Yolo>(MODEL_TAG, kModelSize);
+            yoloTag->seuil = kConfNametag;
+            yoloTag->classePersonne = -1;
+            yoloTag->classeTagAllie = 0;
+            yoloTag->classeTagEnnemi = 1;
+        } catch (const std::exception &e) {
+            const QString err = QString("Erreur chargement ONNX: %1").arg(e.what());
+            std::cerr << err.toStdString() << "\n";
+            annonce(err);
+            return;
+        }
+
+        titan::TitanTwoHid t2(titanIndex_);
+        std::cerr << "[Init] OpenCV " << CV_VERSION
+                  << " | YOLO=" << yoloBody->providerName() << "/" << yoloTag->providerName()
+                  << " | HID backend=" << titan::TitanTwoHid::backendName()
+                  << " | T2:" << (t2.isOpen() ? "OK" : "OFF") << "\n";
+
+        annonce("Ouverture Elgato 1080p120 (Media Foundation)...");
+        captureThread_ = std::thread([this] { captureLoop(); });
+        bool firstInfer = true;
+
+        std::mutex bodyMtx;
+        std::condition_variable bodyCv;
+        bool bodyBusy = false;
+        bool bodyRun = false;
+        bool bodyDone = true;
+        bool bodyStop = false;
+        std::vector<float> bodyBlobBuf;
+        int bodyImgW = 0;
+        int bodyImgH = 0;
+        double bodyEchelle = 1.0;
+        cv::Rect bodyRoiOffset;
+        std::vector<cv::Rect> latestPersonnes;
+        double latestBodyMs = 0.0;
+
+        std::thread bodyWorker([&]() {
+            while (true) {
+                std::unique_lock<std::mutex> lk(bodyMtx);
+                bodyCv.wait(lk, [&]() { return bodyRun || bodyStop; });
+                if (bodyStop) break;
+                bodyRun = false;
+                const int w = bodyImgW;
+                const int h = bodyImgH;
+                const double sc = bodyEchelle;
+                const cv::Rect roiOff = bodyRoiOffset;
+                lk.unlock();
+
+                const auto ts0 = std::chrono::steady_clock::now();
+#ifdef HAVE_ONNXRUNTIME
+                auto objs = yoloBody->detecteBlob(bodyBlobBuf.data(), bodyBlobBuf.size(), w, h, sc);
+#else
+                (void)w; (void)h; (void)sc;
+                std::vector<Objet> objs;
+#endif
+                const auto ts1 = std::chrono::steady_clock::now();
+                const double ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+
+                std::vector<cv::Rect> rects;
+                rects.reserve(objs.size());
+                for (const auto &o : objs) {
+                    if (o.type == KindObjet::Personne) {
+                        cv::Rect r = o.rectangle;
+                        r.x += roiOff.x;
+                        r.y += roiOff.y;
+                        rects.push_back(r);
+                    }
+                }
+
+                lk.lock();
+                latestPersonnes = std::move(rects);
+                latestBodyMs = ms;
+                bodyBusy = false;
+                bodyDone = true;
+                lk.unlock();
+                bodyCv.notify_one();
+            }
+        });
+
+        cv::Mat sharedBlobMat;
+        cv::Mat scratchRedim;
+        cv::Mat scratchCarre;
+        cv::Mat roiNv12Scratch;
+        cv::Mat frameInferBgr;
+
+        uint64_t lastSeq = 0;
+        double camFps = 0.0;
+        auto yoloT0 = std::chrono::steady_clock::now();
+        int yoloCount = 0;
+        auto lastT2Retry = yoloT0;
+        double fps = 0.0;
+
+        // État feedforward & lissage stick (identique à test_model_on_elgato.py)
+        bool hasPrevCible = false;
+        double prevCibleX = 0.0;
+        double prevCibleY = 0.0;
+        std::chrono::steady_clock::time_point prevCibleTime{};
+        double vx = 0.0;
+        double vy = 0.0;
+        double smoothRx = 0.0;
+        double smoothRy = 0.0;
+
+        while (continuer_) {
+            const auto nowRetry = std::chrono::steady_clock::now();
+            if (!t2.isOpen() && std::chrono::duration<double>(nowRetry - lastT2Retry).count() >= 2.0) {
+                lastT2Retry = nowRetry;
+                t2.reconnect();
+            }
+
+            if (capError_) {
+                annonce(QString("T2:%1 | Elgato introuvable (cam %2, MF/DSHOW).")
+                            .arg(t2.isOpen() ? "OK" : "OFF")
+                            .arg(camIndex_));
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+
+            int slotIdx = -1;
+            {
+                std::unique_lock<std::mutex> lk(capMutex_);
+                capCv_.wait_for(lk, std::chrono::milliseconds(20), [&]() {
+                    return !continuer_ || (latestIdx_ >= 0 && ring_[latestIdx_].seq != lastSeq);
+                });
+                if (!continuer_) break;
+                if (latestIdx_ >= 0 && ring_[latestIdx_].seq != lastSeq) {
+                    workerSlot_ = latestIdx_;
+                    slotIdx = workerSlot_;
+                    lastSeq = ring_[slotIdx].seq;
+                    camFps = capFps_;
+                }
+            }
+            if (slotIdx < 0) continue;
+
+            const FrameSlot &slot = ring_[slotIdx];
+            const int frameW = slot.width;
+            const int frameH = slot.height;
+            if (slot.data.empty() || frameW <= 0 || frameH <= 0) continue;
+
+            cv::Rect roiRect(0, 0, frameW, frameH);
+            cv::Mat frameInfer;
+            if (slot.isNv12) {
+                if (roiActif_ && frameW >= kModelSize && frameH >= kModelSize) {
+                    const int rx1 = ((frameW - kModelSize) / 2) & ~1;
+                    const int ry1 = ((frameH - kModelSize) / 2) & ~1;
+                    roiRect = cv::Rect(rx1, ry1, kModelSize, kModelSize);
+
+                    const int roiNvRows = kModelSize * 3 / 2;
+                    if (roiNv12Scratch.rows != roiNvRows || roiNv12Scratch.cols != kModelSize) {
+                        roiNv12Scratch.create(roiNvRows, kModelSize, CV_8UC1);
+                    }
+                    const uint8_t *yBase = slot.data.data;
+                    const uint8_t *uvBase = yBase + static_cast<size_t>(frameW) * static_cast<size_t>(frameH);
+                    for (int y = 0; y < kModelSize; ++y) {
+                        std::memcpy(roiNv12Scratch.ptr<uint8_t>(y),
+                                    yBase + static_cast<size_t>(ry1 + y) * frameW + rx1,
+                                    static_cast<size_t>(kModelSize));
+                    }
+                    for (int y = 0; y < kModelSize / 2; ++y) {
+                        std::memcpy(roiNv12Scratch.ptr<uint8_t>(kModelSize + y),
+                                    uvBase + static_cast<size_t>(ry1 / 2 + y) * frameW + rx1,
+                                    static_cast<size_t>(kModelSize));
+                    }
+                    cv::cvtColor(roiNv12Scratch, frameInferBgr, cv::COLOR_YUV2BGR_NV12);
+                    frameInfer = frameInferBgr;
+                } else {
+                    cv::cvtColor(slot.data, frameInferBgr, cv::COLOR_YUV2BGR_NV12);
+                    frameInfer = frameInferBgr;
+                }
+            } else {
+                if (roiActif_ && frameW >= kModelSize && frameH >= kModelSize) {
+                    const int rx1 = (frameW - kModelSize) / 2;
+                    const int ry1 = (frameH - kModelSize) / 2;
+                    roiRect = cv::Rect(rx1, ry1, kModelSize, kModelSize);
+                    frameInfer = slot.data(roiRect);
+                } else {
+                    frameInfer = slot.data;
+                }
+            }
+
+            if (firstInfer) {
+                firstInfer = false;
+                annonce("Compilation moteur GPU (1er frame)...");
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            double echelle = 1.0;
+            std::vector<cv::Rect> personnes;
+            std::vector<Objet> objetsTag;
+            double bodyMs = 0.0;
+            double tagMs = 0.0;
+            const bool asyncMode = bodyAsync_.load();
+
+#ifdef HAVE_ONNXRUNTIME
+            Yolo::prepareBlob(frameInfer, kModelSize, sharedBlobMat, scratchRedim, scratchCarre, echelle);
+            const float *blobPtr = sharedBlobMat.ptr<float>();
+            const size_t blobElems = sharedBlobMat.total();
+
+            if (!asyncMode) {
+                const auto tb0 = std::chrono::steady_clock::now();
+                const auto objsB = yoloBody->detecteBlob(blobPtr, blobElems,
+                                                         frameInfer.cols, frameInfer.rows, echelle);
+                const auto tb1 = std::chrono::steady_clock::now();
+                objetsTag = yoloTag->detecteBlob(blobPtr, blobElems,
+                                                 frameInfer.cols, frameInfer.rows, echelle);
+                const auto tb2 = std::chrono::steady_clock::now();
+
+                bodyMs = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+                tagMs  = std::chrono::duration<double, std::milli>(tb2 - tb1).count();
+                personnes.reserve(objsB.size());
+                for (const auto &o : objsB) {
+                    if (o.type == KindObjet::Personne) {
+                        cv::Rect r = o.rectangle;
+                        r.x += roiRect.x;
+                        r.y += roiRect.y;
+                        personnes.push_back(r);
+                    }
+                }
+            } else {
+                bool launchedBody = false;
+                {
+                    std::unique_lock<std::mutex> lk(bodyMtx);
+                    if (!bodyBusy) {
+                        bodyBlobBuf.assign(blobPtr, blobPtr + blobElems);
+                        bodyImgW = frameInfer.cols;
+                        bodyImgH = frameInfer.rows;
+                        bodyEchelle = echelle;
+                        bodyRoiOffset = roiRect;
+                        bodyBusy = true;
+                        bodyDone = false;
+                        bodyRun = true;
+                        launchedBody = true;
+                    }
+                }
+                if (launchedBody) {
+                    bodyCv.notify_one();
+                }
+
+                const auto tt0 = std::chrono::steady_clock::now();
+                objetsTag = yoloTag->detecteBlob(blobPtr, blobElems,
+                                                 frameInfer.cols, frameInfer.rows, echelle);
+                const auto tt1 = std::chrono::steady_clock::now();
+                tagMs = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
+
+                {
+                    std::lock_guard<std::mutex> lk(bodyMtx);
+                    personnes = latestPersonnes;
+                    bodyMs = latestBodyMs;
+                }
+            }
+#else
+            const auto tb0 = std::chrono::steady_clock::now();
+            const auto objetsBody = yoloBody->detecte(frameInfer);
+            const auto tb1 = std::chrono::steady_clock::now();
+            objetsTag = yoloTag->detecte(frameInfer);
+            const auto tb2 = std::chrono::steady_clock::now();
+            bodyMs = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+            tagMs = std::chrono::duration<double, std::milli>(tb2 - tb1).count();
+            for (const auto &obj : objetsBody) {
+                if (obj.type == KindObjet::Personne) {
+                    cv::Rect r = obj.rectangle;
+                    r.x += roiRect.x;
+                    r.y += roiRect.y;
+                    personnes.push_back(r);
+                }
+            }
+#endif
+            const auto tEnd = std::chrono::steady_clock::now();
+            const double totalMs = std::chrono::duration<double, std::milli>(tEnd - t0).count();
+
+            std::vector<cv::Rect> tagsAlliesRects;
+            std::vector<cv::Rect> tagsRects;
+            std::vector<Objet> tagsEnnemis;
+            tagsAlliesRects.reserve(objetsTag.size());
+            tagsRects.reserve(objetsTag.size());
+            tagsEnnemis.reserve(objetsTag.size());
+
+            for (auto obj : objetsTag) {
+                obj.rectangle.x += roiRect.x;
+                obj.rectangle.y += roiRect.y;
+                if (obj.type == KindObjet::TagEnnemi) {
+                    tagsRects.push_back(obj.rectangle);
+                    tagsEnnemis.push_back(obj);
+                } else if (obj.type == KindObjet::TagAllie) {
+                    tagsAlliesRects.push_back(obj.rectangle);
+                }
+            }
+
+            // Association exacte de test_model_on_elgato.py :
+            // seuls les tags ennemis (cls == 1) associés à un corps sont ciblés, visée torse à RATIO_VISEE_Y = 0.42
+            std::vector<Cible> cibles;
+            cibles.reserve(tagsEnnemis.size());
+
+            for (const auto &t : tagsEnnemis) {
+                const double tCx = t.rectangle.x + t.rectangle.width * 0.5;
+                const double tY2 = t.rectangle.y + t.rectangle.height;
+
+                const cv::Rect *bestBody = nullptr;
+                double bestD = 1e18;
+                for (const auto &p : personnes) {
+                    const double pCx = p.x + p.width * 0.5;
+                    const double pY1 = p.y;
+                    if (pY1 >= tY2 - 20.0 && std::abs(pCx - tCx) < kAssocMaxDx) {
+                        const double d = std::abs(pCx - tCx) + std::abs(pY1 - tY2);
+                        if (d < bestD && d < kAssocMaxDy) {
+                            bestD = d;
+                            bestBody = &p;
+                        }
+                    }
+                }
+
+                if (bestBody) {
+                    const double pcx = bestBody->x + bestBody->width * 0.5;
+                    const double pcy = bestBody->y + bestBody->height * kRatioViseeY;
+                    cibles.push_back({pcx, pcy, true});
+                }
+            }
+
+            const double cx0 = frameW * 0.5;
+            const double cy0 = frameH * 0.5;
+
+            bool found = false;
+            double bestDist2 = 1e18;
+            Cible bestCible{0.0, 0.0, false};
+
+            for (const auto &c : cibles) {
+                const double dx = c.x - cx0;
+                const double dy = c.y - cy0;
+                const double d2 = dx * dx + dy * dy;
+                if (d2 < bestDist2) {
+                    bestDist2 = d2;
+                    bestCible = c;
+                    found = true;
+                }
+            }
+
+            // Feedforward vitesse + lissage stick (identique à test_model_on_elgato.py)
+            double rx = 0.0;
+            double ry = 0.0;
+            bool hasPred = false;
+            double predX = 0.0;
+            double predY = 0.0;
+
+            if (found) {
+                const auto nowFf = std::chrono::steady_clock::now();
+                if (hasPrevCible) {
+                    const double dtFf = std::chrono::duration<double>(nowFf - prevCibleTime).count();
+                    if (dtFf > 1e-4) {
+                        double rawVx = (bestCible.x - prevCibleX) / dtFf;
+                        double rawVy = (bestCible.y - prevCibleY) / dtFf;
+                        if (std::abs(rawVx) < kVelDeadzone) rawVx = 0.0;
+                        if (std::abs(rawVy) < kVelDeadzone) rawVy = 0.0;
+                        rawVx = std::clamp(rawVx, -kVelMaxPxS, kVelMaxPxS);
+                        rawVy = std::clamp(rawVy, -kVelMaxPxS, kVelMaxPxS);
+                        vx = kVelLissage * vx + (1.0 - kVelLissage) * rawVx;
+                        vy = kVelLissage * vy + (1.0 - kVelLissage) * rawVy;
+                    }
+                }
+                prevCibleX = bestCible.x;
+                prevCibleY = bestCible.y;
+                prevCibleTime = nowFf;
+                hasPrevCible = true;
+
+                predX = bestCible.x + vx * kDeltaT;
+                predY = bestCible.y + vy * kDeltaT;
+                hasPred = true;
+
+                const double nx = std::clamp((predX - cx0) / (frameW * 0.5), -1.0, 1.0);
+                const double ny = std::clamp((predY - cy0) / (frameH * 0.5), -1.0, 1.0);
+                rx = titan::clampStick(nx * kMaxStick);
+                ry = titan::clampStick(ny * kMaxStick);
+            } else {
+                hasPrevCible = false;
+                vx = 0.0;
+                vy = 0.0;
+            }
+
+            smoothRx = kSmoothStick * smoothRx + (1.0 - kSmoothStick) * rx;
+            smoothRy = kSmoothStick * smoothRy + (1.0 - kSmoothStick) * ry;
+
+            const int written = t2.send({found ? 1.0 : 0.0, smoothRx, smoothRy});
+
+            ++yoloCount;
+            const auto nowYolo = std::chrono::steady_clock::now();
+            const double yDt = std::chrono::duration<double>(nowYolo - yoloT0).count();
+            if (yDt >= 0.5) {
+                fps = yoloCount / yDt;
+                yoloCount = 0;
+                yoloT0 = nowYolo;
+                yoloFpsAtomic_.store(fps);
+            }
+
+            const QString msg = QString(
+                "T2:%1(%2) | %3(%4) | YOLO:%5 DISP:%6 CAM:%7 (tot:%8ms) | P:%9 E:%10 A:%11 C:%12 | rx:%13 ry:%14")
+                .arg(t2.isOpen() ? "OK" : "OFF")
+                .arg(written)
+                .arg(QString::fromStdString(yoloBody->providerName()))
+                .arg(asyncMode ? "ASYNC" : "SEQ")
+                .arg(fps, 0, 'f', 0)
+                .arg(dispFps_.load(), 0, 'f', 0)
+                .arg(camFps, 0, 'f', 0)
+                .arg(totalMs, 0, 'f', 1)
+                .arg(personnes.size())
+                .arg(tagsEnnemis.size())
+                .arg(tagsAlliesRects.size())
+                .arg(cibles.size())
+                .arg(smoothRx, 0, 'f', 1)
+                .arg(smoothRy, 0, 'f', 1);
+
+            {
+                std::lock_guard<std::mutex> verrou(mutex_);
+                roiRectRecu_ = roiActif_ ? roiRect : cv::Rect();
+                personnesRecues_ = std::move(personnes);
+                tagsAlliesRecus_ = std::move(tagsAlliesRects);
+                tagsRecus_ = std::move(tagsRects);
+                ciblesRecues_ = std::move(cibles);
+                hasPredRecu_ = hasPred;
+                predXRecu_ = predX;
+                predYRecu_ = predY;
+                statusRecu_ = msg;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(bodyMtx);
+            bodyStop = true;
+        }
+        bodyCv.notify_one();
+        if (bodyWorker.joinable()) {
+            bodyWorker.join();
+        }
+
+        t2.send({0.0, 0.0, 0.0});
+    }
+
+    static constexpr int kRingSize = 4;
+
+    int camIndex_ = 0;
+    int titanIndex_ = 0;
+    int gpuIndex_ = -1;
+
+#ifdef _WIN32
+    HWND hwnd_ = nullptr;
+    bool renderStarted_ = false;
+#endif
+    std::atomic<int> pendingW_{1280};
+    std::atomic<int> pendingH_{720};
+    std::atomic<bool> resizeDirty_{false};
+    std::atomic<bool> showHud_{true};
+    std::atomic<bool> vsync_{true}; // VSync matérielle sur 165 Hz par défaut (touche V pour DirectFlip/VRR sans VSync)
+
+    // Texture HUD rendue à 10 Hz sur le thread Qt
+    std::mutex hudMutex_;
+    QImage hudImg_;
+    QString lastHudText_;
+    std::atomic<bool> hudDirty_{false};
+
+    // Signal réveil thread D3D11
+    std::mutex dispMutex_;
+    std::condition_variable dispCv_;
+    std::atomic<uint64_t> dispNotifySeq_{0};
+    std::atomic<long> overlayNotifySeq_{0};
+    std::atomic<double> dispFps_{0.0};
+    std::atomic<double> capFpsAtomic_{0.0};
+    std::atomic<double> yoloFpsAtomic_{0.0};
+
+    // Ring buffer 4 slots pré-alloués partagé capture -> D3D11 + worker YOLO (zéro malloc !)
+    std::mutex capMutex_;
+    std::condition_variable capCv_;
+    std::array<FrameSlot, kRingSize> ring_;
+    int latestIdx_ = -1;
+    int dispSlot_ = 0;
+    int workerSlot_ = -1;
+    uint64_t capSeq_ = 0;
+    double capFps_ = 0.0;
+    std::atomic<bool> capError_{false};
+    std::atomic<bool> roiActif_{true};
+    std::atomic<bool> bodyAsync_{false}; // SEQ par défaut : évite la sérialisation Stream 0 entre 2 threads CUDA
+
+    // Partagé worker -> D3D11 (overlays légers)
+    std::mutex mutex_;
+    cv::Rect roiRectRecu_;
+    std::vector<cv::Rect> personnesRecues_;
+    std::vector<cv::Rect> tagsAlliesRecus_;
+    std::vector<cv::Rect> tagsRecus_;
+    std::vector<Cible> ciblesRecues_;
+    bool hasPredRecu_ = false;
+    double predXRecu_ = 0.0;
+    double predYRecu_ = 0.0;
+    QString statusRecu_;
+    std::atomic<bool> continuer_{true};
+    std::thread renderThread_;
+    std::thread captureThread_;
+    std::thread lecteur_;
+};
+
+int main(int argc, char *argv[]) {
+#ifdef _WIN32
+    timeBeginPeriod(1); // Précision timer Windows 1 ms au lieu de 15.6 ms
+#endif
+    QApplication app(argc, argv);
+
+    int camIndex = 0;
+    int titanIndex = kTitanIndex;
+    int gpuIndex = -1;
+    for (int i = 1; i + 1 < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--cam") {
+            camIndex = std::atoi(argv[++i]);
+        } else if (arg == "--titan") {
+            titanIndex = std::atoi(argv[++i]);
+        } else if (arg == "--gpu") {
+            gpuIndex = std::atoi(argv[++i]);
+        }
+    }
+
+    Fenetre fenetre(camIndex, titanIndex, gpuIndex);
+    fenetre.show();
+    const int rc = app.exec();
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
+    return rc;
+}

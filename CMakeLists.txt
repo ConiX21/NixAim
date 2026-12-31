@@ -1,0 +1,72 @@
+cmake_minimum_required(VERSION 3.20)
+project(hat_game_cpp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(SDL2 REQUIRED)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio dnn)
+
+find_path(HIDAPI_INCLUDE_DIR NAMES hidapi/hidapi.h hidapi.h)
+find_library(HIDAPI_LIBRARY NAMES hidapi hidapi-hidraw hidapi-libusb)
+
+set(ONNXRUNTIME_DIR "${CMAKE_SOURCE_DIR}/third_party/onnxruntime" CACHE PATH "Dossier ONNX Runtime GPU")
+find_path(ORT_INCLUDE_DIR NAMES onnxruntime_cxx_api.h PATHS "${ONNXRUNTIME_DIR}/include" NO_DEFAULT_PATH)
+find_library(ORT_LIBRARY NAMES onnxruntime PATHS "${ONNXRUNTIME_DIR}/lib" NO_DEFAULT_PATH)
+
+set(ROOT_DIR "C:/projects/Robot IA Vision" CACHE PATH "Dossier racine du projet")
+set(BODY_MODEL "${ROOT_DIR}/yolo26n.onnx" CACHE FILEPATH "Modele ONNX corps")
+set(TAG_MODEL  "${ROOT_DIR}/runs/detect/train-2/weights/best.onnx" CACHE FILEPATH "Modele ONNX nametags")
+
+add_executable(elgato
+    src/main.cpp
+    src/d3d11_renderer.hpp
+    src/elgato_mf.hpp
+    src/titan_hid.hpp
+    src/yolo.hpp
+)
+
+target_compile_definitions(elgato PRIVATE
+    MODEL_BODY="${BODY_MODEL}"
+    MODEL_TAG="${TAG_MODEL}"
+)
+
+target_link_libraries(elgato PRIVATE
+    Qt6::Widgets
+    ${OpenCV_LIBS}
+    SDL2::SDL2
+)
+
+if(WIN32)
+    target_link_libraries(elgato PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler winmm)
+endif()
+
+if(ORT_INCLUDE_DIR AND ORT_LIBRARY)
+    target_include_directories(elgato PRIVATE ${ORT_INCLUDE_DIR})
+    target_link_libraries(elgato PRIVATE ${ORT_LIBRARY})
+    target_compile_definitions(elgato PRIVATE HAVE_ONNXRUNTIME=1)
+    # Copie les DLLs ONNX Runtime à côté de elgato.exe pour passer avant C:\Windows\System32\onnxruntime.dll
+    add_custom_command(TARGET elgato POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${ONNXRUNTIME_DIR}/lib/onnxruntime.dll"
+            "${ONNXRUNTIME_DIR}/lib/onnxruntime_providers_shared.dll"
+            "${ONNXRUNTIME_DIR}/lib/onnxruntime_providers_cuda.dll"
+            "${ONNXRUNTIME_DIR}/lib/onnxruntime_providers_tensorrt.dll"
+            "$<TARGET_FILE_DIR:elgato>"
+        COMMENT "Copie des DLLs ONNX Runtime GPU (CUDA + TensorRT) dans build/"
+    )
+    message(STATUS "YOLO inference backend: ONNX Runtime GPU (${ORT_LIBRARY})")
+else()
+    message(STATUS "YOLO inference backend: OpenCV DNN (CPU)")
+endif()
+
+if(HIDAPI_INCLUDE_DIR AND HIDAPI_LIBRARY)
+    target_include_directories(elgato PRIVATE ${HIDAPI_INCLUDE_DIR})
+    target_link_libraries(elgato PRIVATE ${HIDAPI_LIBRARY})
+    target_compile_definitions(elgato PRIVATE HAVE_HIDAPI=1)
+    message(STATUS "Titan Two HID backend: hidapi (${HIDAPI_LIBRARY})")
+else()
+    target_compile_definitions(elgato PRIVATE HAVE_SDL_HIDAPI=1)
+    message(STATUS "Titan Two HID backend: SDL2 (SDL_hidapi.h)")
+endif()
