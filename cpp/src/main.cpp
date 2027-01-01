@@ -62,6 +62,7 @@
 #include "weapon_ocr.hpp"
 #include "notice_panel.hpp"
 #include <mmsystem.h>
+#include <dwmapi.h>
 #endif
 
 #ifndef MODEL_BODY
@@ -952,6 +953,20 @@ private:
     bool dragging_ = false;
     bool draggingRand_ = false;
 };
+
+#ifdef _WIN32
+// Barre de titre Windows aux couleurs de l'application (Windows 11 ; sans effet sur les versions antérieures)
+static void applyDarkTitleBar(QWidget *window) {
+    const HWND hwnd = reinterpret_cast<HWND>(window->winId());
+    const BOOL dark = TRUE;                           // boutons clairs sur fond sombre
+    const COLORREF background = RGB(0x0f, 0x12, 0x18); // fond de l'application (#0f1218)
+    const COLORREF text = RGB(0xe6, 0xed, 0xf3);
+    DwmSetWindowAttribute(hwnd, 20 /* USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    DwmSetWindowAttribute(hwnd, 35 /* CAPTION_COLOR */, &background, sizeof(background));
+    DwmSetWindowAttribute(hwnd, 36 /* TEXT_COLOR */, &text, sizeof(text));
+    DwmSetWindowAttribute(hwnd, 34 /* BORDER_COLOR */, &background, sizeof(background));
+}
+#endif
 
 class Fenetre : public QWidget {
 public:
@@ -4487,6 +4502,9 @@ int main(int argc, char *argv[]) {
     }
 
     Fenetre fenetre(camIndex, titanIndex, gpuIndex);
+#ifdef _WIN32
+    applyDarkTitleBar(&fenetre);
+#endif
     fenetre.showMaximized(); // fenêtre Windows agrandie, panneaux visibles
     const int rc = app.exec();
 #ifdef _WIN32
