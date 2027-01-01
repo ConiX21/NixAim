@@ -1,0 +1,24 @@
+{
+  "version": "1.0.0",
+  "format_version": 1,
+  "editable_local_export": true,
+  "image_policy": "Copied into the export",
+  "summary": {
+    "included": 2450,
+    "unlabeled": 19570,
+    "unlabeled_included": 0,
+    "excluded": 0,
+    "skipped": 0,
+    "unsupported_annotations": 0,
+    "errors": [],
+    "warnings": [],
+    "format": "YOLO boxes",
+    "seed": 0,
+    "rebalanced": [],
+    "split": {
+      "train": 1943,
+      "val": 258,
+      "test": 249
+    }
+  }
+}
