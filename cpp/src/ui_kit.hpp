@@ -15,6 +15,16 @@
 #include <QVBoxLayout>
 #include <functional>
 
+namespace ui {
+
+// Couleur d'accent du thème courant (une par jeu)
+inline QColor &accent() {
+    static QColor color("#38bdf8");
+    return color;
+}
+
+} // namespace ui
+
 // Interrupteur : libellé à gauche, bouton glissant à droite. Reste un QCheckBox pour les connexions.
 class ToggleSwitch : public QCheckBox {
 public:
@@ -37,7 +47,7 @@ protected:
         p.setRenderHint(QPainter::Antialiasing);
         const QRectF track(width() - kWidth, (height() - 22) / 2.0, kWidth, 22);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(isChecked() ? "#38bdf8" : "#3a4458"));
+        p.setBrush(isChecked() ? ui::accent() : QColor("#3a4458"));
         if (!isEnabled()) p.setOpacity(0.4);
         p.drawRoundedRect(track, 11, 11);
         p.setBrush(Qt::white);
@@ -180,7 +190,7 @@ private:
 };
 
 inline QString styleSheet() {
-    return QStringLiteral(R"(
+    QString sheet = QStringLiteral(R"(
         QWidget { color: #eef2f8; font-family: "Segoe UI", sans-serif; font-size: 13px; }
         QWidget#root, QDialog { background-color: #0f1218; }
         QToolTip { background-color: #1a2130; color: #eef2f8; border: 1px solid #45526b; padding: 4px; }
@@ -233,6 +243,15 @@ inline QString styleSheet() {
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
     )");
+    // La feuille est écrite avec le bleu d'origine : on y substitue l'accent choisi
+    const QColor a = accent();
+    const bool light = 0.299 * a.redF() + 0.587 * a.greenF() + 0.114 * a.blueF() > 0.5;
+    sheet.replace("#06121c", light ? "#06121c" : "#ffffff"); // texte posé sur l'accent
+    sheet.replace("#6bcdfa", a.lighter(118).name());
+    sheet.replace("#27445a", a.darker(260).name());
+    sheet.replace("#2563eb", a.darker(140).name());
+    sheet.replace("#38bdf8", a.name());
+    return sheet;
 }
 
 } // namespace ui

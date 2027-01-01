@@ -907,7 +907,6 @@ public:
         resize(1480, 860);
         setObjectName("root");
         setAttribute(Qt::WA_StyledBackground, true);
-        setStyleSheet(ui::styleSheet());
 
         // 1) Zone gauche : Pile entre Viewport Elgato (direct D3D11) et Image de test d'accroche
         viewport_ = new VideoViewport(this);
@@ -1037,6 +1036,34 @@ public:
         gameCombo_->setCurrentIndex(initGameIdx);
         topCardLay->addWidget(gameCombo_);
 
+        // Couleur de thème propre à chaque jeu
+        auto *themeLbl = new QLabel("Couleur du thème (pour ce jeu)", topCard);
+        themeLbl->setObjectName("muted");
+        topCardLay->addWidget(themeLbl);
+        auto *themeRow = new QHBoxLayout();
+        themeRow->setSpacing(6);
+        for (const char *hex : {"#38bdf8", "#a855f7", "#22c55e", "#f59e0b", "#ef4444", "#ec4899"}) {
+            auto *sw = new QPushButton(topCard);
+            sw->setFixedSize(22, 22);
+            sw->setFocusPolicy(Qt::NoFocus);
+            sw->setCursor(Qt::PointingHandCursor);
+            sw->setStyleSheet(QString("QPushButton { background-color: %1; border: 2px solid #1a2130; border-radius: 11px; padding: 0; }"
+                                      "QPushButton:hover { border: 2px solid #ffffff; }").arg(hex));
+            QObject::connect(sw, &QPushButton::clicked, this, [this, hex]() { setThemeColor(QColor(hex)); });
+            themeRow->addWidget(sw);
+        }
+        themeRow->addStretch(1);
+        auto *themePick = new QPushButton("...", topCard);
+        themePick->setFocusPolicy(Qt::NoFocus);
+        themePick->setToolTip("Choisir une autre couleur");
+        QObject::connect(themePick, &QPushButton::clicked, this, [this]() {
+            const QColor c = QColorDialog::getColor(ui::accent(), this, "Couleur du thème");
+            if (c.isValid()) setThemeColor(c);
+        });
+        themeRow->addWidget(themePick);
+        topCardLay->addLayout(themeRow);
+        applyTheme();
+
         gameConfigStack_ = new QStackedWidget(configPanel_);
 
         // ══════ PAGE 0 : Call Of Duty - MW4 ══════
@@ -1139,7 +1166,7 @@ public:
             QPushButton {
                 background-color: #1e293b;
                 color: #f0f6fc;
-                border: 1px solid #3b82f6;
+                border: 1px solid #45526b;
                 border-radius: 5px;
                 padding: 6px 10px;
                 font-size: 12px;
@@ -1939,6 +1966,7 @@ public:
                 setTestPreviewMode(false);
             }
             activeGameIdx_.store(idx);
+            applyTheme();
             gameReloadRequested_.store(true);
             if (gameConfigStack_ && idx < gameConfigStack_->count()) {
                 gameConfigStack_->setCurrentIndex(idx);
@@ -2165,6 +2193,27 @@ private:
     QString settingsFilePath() const {
         const auto p = getExecutableDir() / "VectorAim.ini";
         return QString::fromStdString(p.u8string());
+    }
+
+    // Clé du réglage de couleur du jeu sélectionné, et couleur par défaut de ce jeu
+    QString themeKey() const {
+        const int idx = activeGameIdx_.load();
+        const QString id = idx >= 0 && idx < static_cast<int>(games_.size()) ? games_[idx].id : QString("default");
+        return "theme/" + id;
+    }
+
+    void applyTheme() {
+        const QString fallback = themeKey().endsWith("fortnite") ? "#a855f7" : "#38bdf8";
+        const QColor c(QSettings(settingsFilePath(), QSettings::IniFormat).value(themeKey(), fallback).toString());
+        ui::accent() = c.isValid() ? c : QColor(fallback);
+        setStyleSheet(ui::styleSheet());
+        for (QWidget *w : findChildren<QWidget *>()) w->update(); // les interrupteurs se redessinent
+    }
+
+    void setThemeColor(const QColor &c) {
+        QSettings(settingsFilePath(), QSettings::IniFormat).setValue(themeKey(), c.name());
+        applyTheme();
+        logMessage(QString("[IHM] Couleur du thème : %1").arg(c.name().toUpper()));
     }
 
     void loadSettings() {
