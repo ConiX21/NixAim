@@ -19,19 +19,21 @@
 
 class RecoilRecorder {
 public:
-    static constexpr double kStartUpPxS = 45.0;   // montée moyenne (5 images) qui déclenche un chargeur
-    static constexpr double kQuietSec = 0.40;     // sans nouveau sommet : le tir est fini
+    // Le tir est délimité par le compteur de munitions : il change à chaque balle, quel que soit le recul
+    static constexpr double kShotGapSec = 0.60;   // compteur immobile depuis ce temps : le tir est fini
+    static constexpr double kStartGapSec = 0.40;  // deux changements rapprochés : on tire (pas un rechargement)
+    static constexpr int kCounterDiffPx = 200;    // pixels de chiffres différents pour compter un changement
     static constexpr double kMinTakeSec = 0.80;   // plus court : pas un chargeur
-    static constexpr double kMinClimbPx = 40.0;   // montée plus faible : ignoré (rechargement)
-    static constexpr double kNewPeakPx = 3.0;     // gain minimal pour compter un nouveau sommet
-    static constexpr double kMaxTakeSec = 12.0;
+    static constexpr double kMinClimbPx = 25.0;   // montée plus faible : ignoré
+    static constexpr double kMaxTakeSec = 40.0;
+    static constexpr double kMinDriftPxS = 8.0;   // dérive plus faible : non compensée
     static constexpr double kSpread = 0.25;       // écart toléré entre chargeurs
-    static constexpr size_t kPreRoll = 5;         // images gardées avant le déclenchement
 
     struct Result {
         int takes = 0;        // chargeurs enregistrés
         int used = 0;         // chargeurs concordants
         double speed = 0.0;   // vitesse de montée retenue (px/s), 0 si moins de 2 concordants
+        double speedX = 0.0;  // dérive latérale (px/s, + = droite), 0 si elle change d'un chargeur à l'autre
     };
 
     struct Sample {
@@ -64,19 +66,24 @@ public:
         Result r;
         r.takes = static_cast<int>(takes_.size());
         std::vector<double> speeds;
-        for (const auto &take : takes_) speeds.push_back(slope(take));
+        for (const auto &take : takes_) speeds.push_back(slope(take, &Sample::dy));
         if (speeds.empty()) return r;
         std::vector<double> sorted = speeds;
         std::sort(sorted.begin(), sorted.end());
         const double med = 0.5 * (sorted[(sorted.size() - 1) / 2] + sorted[sorted.size() / 2]);
         double sum = 0.0;
-        for (double v : speeds) {
-            if (med > 0.0 && std::abs(v - med) <= kSpread * med) {
-                sum += v;
+        std::vector<double> drifts; // dérive des chargeurs retenus
+        for (size_t i = 0; i < speeds.size(); ++i) {
+            if (med > 0.0 && std::abs(speeds[i] - med) <= kSpread * med) {
+                sum += speeds[i];
+                drifts.push_back(slope(takes_[i], &Sample::dx));
                 ++r.used;
             }
         }
-        if (r.used >= 2) r.speed = sum / r.used;
+        if (r.used >= 2) {
+            r.speed = sum / r.used;
+            r.speedX = consistentDrift(drifts);
+        }
         return r;
     }
 
@@ -92,6 +99,11 @@ public:
 
     bool active() const { return active_.load(); }
 
+    int count() {
+        std::lock_guard<std::mutex> lk(mutex_);
+        return static_cast<int>(takes_.size());
+    }
+
     // Thread de traitement : plan gris natif (ou BGR) + heure de capture. Retourne un message à journaliser.
     std::string feed(const cv::Mat &frame, double tSec) {
         std::lock_guard<std::mutex> lk(mutex_);
@@ -105,35 +117,52 @@ public:
         // Le décor descend quand la vue monte, et part à gauche quand la vue va à droite
         const Sample s{tSec, -m.shift.x, m.shift.y, m.points};
 
+        const bool shot = counterChanged(frame);
+
         if (!firing_) {
             pending_.push_back(s);
-            if (pending_.size() > kPreRoll) pending_.pop_front();
-            double up = 0.0;
-            for (const Sample &p : pending_) up += p.dy;
-            if (pending_.size() == kPreRoll && up / std::max(0.001, tSec - pending_.front().t) >= kStartUpPxS) {
-                firing_ = true;
-                current_.assign(pending_.begin(), pending_.end());
-                pending_.clear();
-                startT_ = tSec;
-                peakT_ = tSec;
-                climb_ = 0.0;
-                peak_ = 0.0;
+            while (!pending_.empty() && tSec - pending_.front().t > kStartGapSec + 0.05) pending_.pop_front();
+            if (shot) {
+                if (tSec - lastShotT_ <= kStartGapSec) {
+                    // Début du tir = premier des deux changements
+                    firing_ = true;
+                    startT_ = lastShotT_;
+                    current_.clear();
+                    for (const Sample &p : pending_) {
+                        if (p.t >= startT_) current_.push_back(p);
+                    }
+                    pending_.clear();
+                }
+                lastShotT_ = tSec;
             }
             return {};
         }
 
         current_.push_back(s);
-        // Fin sur le sommet de la montée : le retour de la vue et le rechargement sont exclus
-        climb_ += s.dy;
-        if (climb_ > peak_ + kNewPeakPx) {
-            peak_ = climb_;
-            peakT_ = tSec;
-        }
-        if (tSec - peakT_ >= kQuietSec || tSec - startT_ >= kMaxTakeSec) return finishTake();
+        if (shot) lastShotT_ = tSec;
+        if (tSec - lastShotT_ >= kShotGapSec || tSec - startT_ >= kMaxTakeSec) return finishTake();
         return {};
     }
 
 private:
+    // Chiffres du chargeur en cours (bas droite). Le décor est retiré avant le seuil : seuls les traits clairs restent.
+    bool counterChanged(const cv::Mat &frame) {
+        const cv::Rect roi(frame.cols * 1610 / 1920, frame.rows * 945 / 1080, frame.cols * 80 / 1920,
+                           frame.rows * 45 / 1080);
+        cv::Mat gray = frame(roi), hat, mask, diff;
+        if (gray.channels() != 1) cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
+        if (gray.size() != cv::Size(80, 45)) cv::resize(gray, gray, cv::Size(80, 45), 0, 0, cv::INTER_AREA);
+        cv::morphologyEx(gray, hat, cv::MORPH_TOPHAT, cv::getStructuringElement(cv::MORPH_RECT, {15, 15}));
+        cv::threshold(hat, mask, 45, 255, cv::THRESH_BINARY);
+        bool changed = false;
+        if (!counter_.empty()) {
+            cv::bitwise_xor(mask, counter_, diff);
+            changed = cv::countNonZero(diff) > kCounterDiffPx;
+        }
+        counter_ = mask;
+        return changed;
+    }
+
     static std::string sanitize(const std::string &name) {
         std::string out;
         for (unsigned char c : name) out += (std::isalnum(c) || c == '-') ? char(c) : '_';
@@ -142,16 +171,29 @@ private:
 
     void resetMeasure() {
         tracker_.reset();
+        counter_.release();
+        lastShotT_ = -10.0;
         pending_.clear();
         current_.clear();
         firing_ = false;
     }
 
-    // Pente (px/s) de la montée cumulée, par moindres carrés
-    static double slope(const std::vector<Sample> &take) {
+    // Dérive moyenne, seulement si elle est nette et de même sens à chaque chargeur
+    static double consistentDrift(const std::vector<double> &v) {
+        double mean = 0.0;
+        for (double d : v) mean += d / v.size();
+        if (std::abs(mean) < kMinDriftPxS) return 0.0;
+        for (double d : v) {
+            if (d * mean <= 0.0 || std::abs(d - mean) > 0.5 * std::abs(mean)) return 0.0;
+        }
+        return mean;
+    }
+
+    // Pente (px/s) du mouvement cumulé, par moindres carrés
+    static double slope(const std::vector<Sample> &take, double Sample::*axis) {
         double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, y = 0;
         for (const Sample &s : take) {
-            y += s.dy;
+            y += s.*axis;
             const double x = s.t - take.front().t;
             n += 1; sx += x; sy += y; sxx += x * x; sxy += x * y;
         }
@@ -161,18 +203,18 @@ private:
 
     std::string finishTake() {
         firing_ = false;
-        const double duration = peakT_ - startT_;
-        if (duration < kMinTakeSec || peak_ < kMinClimbPx) {
-            current_.clear();
-            return {};
-        }
-        // Retire tout ce qui suit le sommet
-        while (!current_.empty() && current_.back().t > peakT_) current_.pop_back();
+        // Retire ce qui suit la dernière balle (retour de la vue)
+        while (!current_.empty() && current_.back().t > lastShotT_) current_.pop_back();
 
+        const double duration = lastShotT_ - startT_;
         double climb = 0.0, drift = 0.0;
         for (const Sample &s : current_) {
             drift += s.dx;
             climb += s.dy;
+        }
+        if (duration < kMinTakeSec || climb < kMinClimbPx) {
+            current_.clear();
+            return {};
         }
         const size_t count = current_.size();
         takes_.push_back(current_);
@@ -217,7 +259,8 @@ private:
     std::string weapon_;
     std::filesystem::path path_;
     MotionTracker tracker_;
-    double prevT_ = 0.0, startT_ = 0.0, peakT_ = 0.0, climb_ = 0.0, peak_ = 0.0;
+    double prevT_ = 0.0, startT_ = 0.0, lastShotT_ = -10.0;
+    cv::Mat counter_;
     int frameW_ = 0, frameH_ = 0;
     bool firing_ = false;
     std::deque<Sample> pending_;

@@ -1,0 +1,37 @@
+#pragma once
+// Lecture du nom de l'arme dans le HUD (bas droite) avec Tesseract.
+
+#include <chrono>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <opencv2/core.hpp>
+#include <string>
+
+namespace tesseract {
+class TessBaseAPI;
+}
+
+class WeaponOcr {
+public:
+    WeaponOcr();
+    ~WeaponOcr();
+
+    // Thread de traitement : garde une copie de la zone du nom (image native grise ou BGR).
+    void offer(const cv::Mat &frame);
+
+    // Zone lue, en repère 1920x1080 (hauteur fixe 32).
+    void setZone(int x, int y, int w);
+
+    // Thread UI : lit la dernière zone reçue. Vide si rien de récent ou de lisible.
+    std::string read(const std::filesystem::path &tessdata);
+
+private:
+    std::mutex mutex_;
+    cv::Mat crop_;
+    cv::Mat wide_;          // coin bas droit, pour diagnostiquer une lecture fausse
+    std::string lastText_;
+    int x_ = 1620, y_ = 990, w_ = 162;
+    std::chrono::steady_clock::time_point stamp_{};
+    std::unique_ptr<tesseract::TessBaseAPI> api_;
+};

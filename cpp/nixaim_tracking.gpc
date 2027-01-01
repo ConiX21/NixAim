@@ -5,6 +5,17 @@ fix32 aim_x   = 0.0;
 fix32 aim_y   = 0.0;
 fix32 recul_y = 0.0; // % de stick envoye par VectorAim pour l'arme active
 fix32 out_y   = 0.0;
+fix32 recul_x = 0.0; // compensation horizontale (- = gauche)
+fix32 out_x   = 0.0;
+fix32 rapide  = 0.0; // 1 = tir rapide pour l'arme active
+
+// R2 / RT presse puis relache en boucle (environ 11 tirs par seconde)
+combo TirRapide {
+    set_val(BUTTON_5, 100.0);
+    wait(40);
+    set_val(BUTTON_5, 0.0);
+    wait(50);
+}
 
 main {
     if (gcv_ready()) {
@@ -13,23 +24,35 @@ main {
             gcv_read(4, &aim_x);
             gcv_read(8, &aim_y);
             gcv_read(12, &recul_y);
+            gcv_read(16, &recul_x);
+            gcv_read(20, &rapide);
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
             recul_y = 0.0;
+            recul_x = 0.0;
+            rapide = 0.0;
         }
+    }
+
+    // Tir rapide tant que R2 / RT est maintenu (avec ou sans visee)
+    if (rapide == 1.0 && get_actual(BUTTON_5) > 0.0) {
+        combo_run(TirRapide);
+    } else {
+        combo_stop(TirRapide);
     }
 
     // Actif uniquement lorsque L2 / LT (BUTTON_8) est maintenu
     if (get_actual(BUTTON_8) > 0.0) {
-        if (aim_x != 0.0) {
-            set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + aim_x, -100.0, 100.0));
-        }
-
+        out_x = aim_x;
         out_y = aim_y;
         // R2 / RT (BUTTON_5) : compensation du recul
         if (get_actual(BUTTON_5) > 0.0) {
             out_y = out_y + recul_y;
+            out_x = out_x + recul_x;
+        }
+        if (out_x != 0.0) {
+            set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + out_x, -100.0, 100.0));
         }
         if (out_y != 0.0) {
             set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + out_y, -100.0, 100.0));

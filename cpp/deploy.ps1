@@ -1,4 +1,4 @@
-# Déploie automatiquement toutes les DLLs MSYS2 / Qt6 / OpenCV / SDL2 nécessaires dans build/
+﻿# Déploie automatiquement toutes les DLLs MSYS2 / Qt6 / OpenCV / SDL2 nécessaires dans build/
 # pour que build\VectorAim.exe soit 100% autonome par simple double-clic (sans lancer.bat).
 $ErrorActionPreference = "Stop"
 
@@ -23,6 +23,15 @@ if (Test-Path $styleSrc) {
     $styleDst = Join-Path $buildDir "styles"
     New-Item -ItemType Directory -Force -Path $styleDst | Out-Null
     Copy-Item -Force $styleSrc $styleDst
+}
+
+# Donnees OCR (lecture du nom de l'arme)
+$tessDst = Join-Path $buildDir "tessdata"
+New-Item -ItemType Directory -Force -Path $tessDst | Out-Null
+# Modele "best" (15 Mo) : celui de MSYS2 ("fast") confond les chiffres de la police du jeu (.50 lu .08)
+$model = Join-Path $tessDst "eng.traineddata"
+if (-not (Test-Path $model) -or (Get-Item $model).Length -lt 10MB) {
+    Invoke-WebRequest -UseBasicParsing "https://github.com/tesseract-ocr/tessdata_best/raw/main/eng.traineddata" -OutFile $model
 }
 
 # 2) Résolution récursive des DLLs MSYS2 importées (statique via objdump -p)

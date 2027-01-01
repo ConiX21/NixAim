@@ -19,8 +19,12 @@ set(ROOT_DIR "C:/projects/Robot IA Vision" CACHE PATH "Dossier racine du projet"
 set(BODY_MODEL "${ROOT_DIR}/yolo26n.onnx" CACHE FILEPATH "Modele ONNX corps")
 set(TAG_MODEL  "${ROOT_DIR}/runs/detect/train-2/weights/best.onnx" CACHE FILEPATH "Modele ONNX nametags")
 
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(TESSERACT REQUIRED IMPORTED_TARGET tesseract)
+
 add_executable(VectorAim
     src/main.cpp
+    src/weapon_ocr.cpp
     src/cod_test_image.hpp
     src/d3d11_renderer.hpp
     src/elgato_mf.hpp
@@ -37,6 +41,7 @@ target_compile_definitions(VectorAim PRIVATE
 target_link_libraries(VectorAim PRIVATE
     Qt6::Widgets
     ${OpenCV_LIBS}
+    PkgConfig::TESSERACT
     SDL2::SDL2
 )
 

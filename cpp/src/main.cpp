@@ -2,21 +2,15 @@
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
-#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QFont>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
-#include <QFile>
 #include <QImage>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
-#include <QLineEdit>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
@@ -27,7 +21,6 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
-#include <QSignalBlocker>
 #include <QShowEvent>
 #include <QSlider>
 #include <QStackedWidget>
@@ -65,6 +58,9 @@
 #include "elgato_mf.hpp"
 #include "recoil_recorder.hpp"
 #include "stick_calibrator.hpp"
+#include "recoil_panel.hpp"
+#include "weapon_ocr.hpp"
+#include "notice_panel.hpp"
 #include <mmsystem.h>
 #endif
 
@@ -301,120 +297,6 @@ inline void computeRandomZoneGeom(int mode,
         outRy = r;
     }
 }
-// Analyseur visuel anti-recul en temps réel (corrélation de phase 128x128 sur le plan Y 640x360, ~0.2 ms CPU) :
-// Mesure la montée verticale et la dérive horizontale du réticule lors du tir et calcule la compensation stick.
-struct VisualAntiRecoil {
-    static constexpr int kPatch = 128;
-    cv::Mat hannWin_;
-    cv::Mat prevPatch_;
-    cv::Mat curPatch_;
-    cv::Mat grayScratch_;
-    bool hasPrev_ = false;
-    double prevUpVel_ = 0.0;
-    double filtRightVel_ = 0.0;
-    double recoilHoldSec_ = 0.0;
-    double intY_ = 0.0;
-    double outRx_ = 0.0;
-    double outRy_ = 0.0;
-
-    VisualAntiRecoil() {
-        cv::createHanningWindow(hannWin_, cv::Size(kPatch, kPatch), CV_32F);
-    }
-
-    void reset() {
-        hasPrev_ = false;
-        prevUpVel_ = 0.0;
-        filtRightVel_ = 0.0;
-        recoilHoldSec_ = 0.0;
-        intY_ = 0.0;
-        outRx_ = 0.0;
-        outRy_ = 0.0;
-    }
-
-    // Retourne (compRx, compRy) : compRy > 0 tire vers le bas (contre la montée), compRx contre la dérive horizontale
-    std::pair<double, double> update(const cv::Mat &yOrBgr, bool isGray8, double dtSec, double strength) {
-        if (yOrBgr.empty() || yOrBgr.cols < kPatch + 8 || yOrBgr.rows < kPatch + 8) {
-            reset();
-            return {0.0, 0.0};
-        }
-
-        // Patch 128x128 centré en haut-milieu (évite le canon de l'arme en bas à droite et le HUD)
-        const int cx = yOrBgr.cols / 2;
-        const int cy = std::clamp(int(yOrBgr.rows * 0.42), kPatch / 2, yOrBgr.rows - kPatch / 2);
-        const cv::Rect patchRc(cx - kPatch / 2, cy - kPatch / 2, kPatch, kPatch);
-
-        if (isGray8) {
-            yOrBgr(patchRc).convertTo(curPatch_, CV_32F);
-        } else {
-            cv::cvtColor(yOrBgr(patchRc), grayScratch_, cv::COLOR_BGR2GRAY);
-            grayScratch_.convertTo(curPatch_, CV_32F);
-        }
-
-        if (!hasPrev_) {
-            curPatch_.copyTo(prevPatch_);
-            hasPrev_ = true;
-            return {0.0, 0.0};
-        }
-
-        double response = 0.0;
-        const cv::Point2d shift = cv::phaseCorrelate(prevPatch_, curPatch_, hannWin_, &response);
-        curPatch_.copyTo(prevPatch_);
-
-        dtSec = std::clamp(dtSec, 0.004, 0.08);
-        const bool validShift = (response >= 0.14) && (std::abs(shift.x) <= 26.0) && (std::abs(shift.y) <= 26.0);
-
-        if (validShift) {
-            // shift.y > 0 : le décor descend -> le réticule est monté (recul vertical)
-            // shift.x < 0 : le décor part à gauche -> le réticule a dévié à droite (recul horizontal)
-            const double upVel = shift.y / dtSec;
-            const double rightVel = -shift.x / dtSec;
-            const double upJerk = upVel - prevUpVel_;
-            prevUpVel_ = upVel;
-
-            // Détection de tir actif : montée rapide ou impulsion brusque vers le haut
-            if (upVel >= 48.0 || (upJerk >= 40.0 && upVel > 20.0)) {
-                recoilHoldSec_ = 0.16;
-            } else {
-                recoilHoldSec_ = std::max(0.0, recoilHoldSec_ - dtSec);
-            }
-
-            if (recoilHoldSec_ > 0.0) {
-                if (upVel > 8.0) {
-                    intY_ = std::clamp(intY_ + upVel * dtSec * 0.11, 0.0, 28.0);
-                } else if (upVel < -15.0) {
-                    // Évite de tirer vers le sol si on sur-compense
-                    intY_ = std::max(0.0, intY_ - std::abs(upVel) * dtSec * 0.18);
-                } else {
-                    intY_ *= std::exp(-dtSec * 2.5);
-                }
-
-                filtRightVel_ = 0.55 * filtRightVel_ + 0.45 * rightVel;
-                const double rawRy = (std::max(0.0, upVel) * 0.085 + intY_) * strength;
-                const double rawRx = (std::abs(filtRightVel_) > 15.0) ? (-filtRightVel_ * 0.055 * strength) : 0.0;
-
-                outRy_ = std::clamp(0.35 * outRy_ + 0.65 * rawRy, 0.0, 52.0);
-                outRx_ = std::clamp(0.45 * outRx_ + 0.55 * rawRx, -28.0, 28.0);
-            } else {
-                const double decay = std::exp(-dtSec * 22.0);
-                intY_ *= decay;
-                filtRightVel_ *= decay;
-                outRx_ *= decay;
-                outRy_ *= decay;
-                if (std::abs(outRx_) < 0.2) outRx_ = 0.0;
-                if (outRy_ < 0.2) outRy_ = 0.0;
-            }
-        } else {
-            recoilHoldSec_ = std::max(0.0, recoilHoldSec_ - dtSec);
-            const double decay = std::exp(-dtSec * 18.0);
-            intY_ *= decay;
-            outRx_ *= decay;
-            outRy_ *= decay;
-        }
-
-        return {outRx_, outRy_};
-    }
-};
-
 constexpr double kVelLissage     = 0.30; // Faible retard sur la vitesse de rapprochement (pour freinage PD réactif)
 constexpr double kVelMaxPxS      = 1400.0;
 constexpr double kVelDeadzone    = 25.0;
@@ -1783,178 +1665,6 @@ public:
         });
         aimLay->addWidget(chaseBoostCheck);
 
-        // Anti-recul automatique par analyse visuelle (vertical + horizontal)
-        auto *recoilSep = new QFrame(aimSec);
-        recoilSep->setFrameShape(QFrame::HLine);
-        recoilSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
-        aimLay->addWidget(recoilSep);
-
-        auto *antiRecoilCheck = new QCheckBox("Anti-recul auto (vision)", aimSec);
-        antiRecoilCheck->setChecked(antiRecoilEnabled_.load());
-        antiRecoilCheck->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(antiRecoilCheck);
-
-        auto *recoilHdr = new QHBoxLayout();
-        auto *recoilLbl = new QLabel("Force anti-recul", aimSec);
-        recoilLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *recoilValLbl = new QLabel(QString("%1x").arg(antiRecoilStrength_.load(), 0, 'f', 2), aimSec);
-        recoilValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
-        recoilHdr->addWidget(recoilLbl);
-        recoilHdr->addStretch(1);
-        recoilHdr->addWidget(recoilValLbl);
-        aimLay->addLayout(recoilHdr);
-
-        auto *recoilSlider = new QSlider(Qt::Horizontal, aimSec);
-        recoilSlider->setRange(20, 200);
-        recoilSlider->setValue(std::clamp(int(std::round(antiRecoilStrength_.load() * 100.0)), 20, 200));
-        recoilSlider->setFocusPolicy(Qt::NoFocus);
-        recoilSlider->setEnabled(antiRecoilEnabled_.load());
-        aimLay->addWidget(recoilSlider);
-
-        QObject::connect(antiRecoilCheck, &QCheckBox::toggled, this, [this, recoilSlider](bool checked) {
-            antiRecoilEnabled_.store(checked);
-            recoilSlider->setEnabled(checked);
-            saveSettings();
-            logMessage(QString("[Aim] Anti-recul auto (vision) : %1 (force %2x)")
-                           .arg(checked ? "ACTIVE" : "DESACTIVE")
-                           .arg(antiRecoilStrength_.load(), 0, 'f', 2));
-        });
-        QObject::connect(recoilSlider, &QSlider::valueChanged, this, [this, recoilValLbl](int val) {
-            const double s = std::clamp(val / 100.0, 0.20, 2.00);
-            antiRecoilStrength_.store(s);
-            recoilValLbl->setText(QString("%1x").arg(s, 0, 'f', 2));
-        });
-        QObject::connect(recoilSlider, &QSlider::sliderReleased, this, [this]() {
-            saveSettings();
-            logMessage(QString("[Aim] Force anti-recul : %1x").arg(antiRecoilStrength_.load(), 0, 'f', 2));
-        });
-
-        // Enregistrement manuel du recul (mesure brute)
-        // Arme active : liste des armes déjà réglées, ou nom libre pour en ajouter une
-        auto *weaponCombo = new QComboBox(aimSec);
-        weaponCombo->setEditable(true);
-        weaponCombo->setInsertPolicy(QComboBox::NoInsert);
-        weaponCombo->setFocusPolicy(Qt::ClickFocus);
-        auto *weaponEdit = weaponCombo->lineEdit();
-        weaponEdit->setPlaceholderText("Nom de l'arme");
-        aimLay->addWidget(weaponCombo);
-
-        auto *recoilPctSpin = new QDoubleSpinBox(aimSec);
-        recoilPctSpin->setRange(0.0, 60.0);
-        recoilPctSpin->setSingleStep(1.0);
-        recoilPctSpin->setDecimals(1);
-        recoilPctSpin->setPrefix("Recul de l'arme : ");
-        recoilPctSpin->setSuffix(" % (0 = off)");
-        recoilPctSpin->setKeyboardTracking(false);
-        recoilPctSpin->setFocusPolicy(Qt::ClickFocus);
-        aimLay->addWidget(recoilPctSpin);
-
-        const auto weaponKey = [](const QString &name) {
-            return name.trimmed().replace('/', '_').replace('\\', '_');
-        };
-        {
-            weaponCombo->addItems(readWeapons().keys());
-            QSettings st(settingsFilePath(), QSettings::IniFormat);
-            const QString last = st.value("recul_arme_active").toString();
-            weaponCombo->setCurrentText(last);
-            const double v = readWeapons().value(last).toObject().value("recul_y").toDouble(0.0);
-            recoilPctSpin->setValue(v);
-            recoilPct_.store(recoilPctSpin->value());
-        }
-        // Choix d'une arme : on recharge sa valeur (une arme inconnue démarre à 0)
-        QObject::connect(weaponCombo, &QComboBox::currentTextChanged, this,
-                         [this, recoilPctSpin, weaponKey](const QString &name) {
-            const QString key = weaponKey(name);
-            QSettings st(settingsFilePath(), QSettings::IniFormat);
-            const double v = readWeapons().value(key).toObject().value("recul_y").toDouble(0.0);
-            const QSignalBlocker block(recoilPctSpin);
-            recoilPctSpin->setValue(v);
-            recoilPct_.store(recoilPctSpin->value());
-            st.setValue("recul_arme_active", key);
-        });
-        QObject::connect(recoilPctSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
-                         [this, weaponCombo, weaponKey](double v) {
-            recoilPct_.store(v);
-            const QString key = weaponKey(weaponCombo->currentText());
-            if (key.isEmpty()) return;
-            QSettings st(settingsFilePath(), QSettings::IniFormat);
-            writeWeapon(key, v);
-            st.setValue("recul_arme_active", key);
-            if (weaponCombo->findText(key) < 0) {
-                const QSignalBlocker block(weaponCombo);
-                weaponCombo->addItem(key);
-            }
-            logMessage(QString("[Recul] %1 : %2 %").arg(key).arg(v, 0, 'f', 1));
-        });
-        auto *recordBtn = new QPushButton("Enregistrer le recul", aimSec);
-        recordBtn->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(recordBtn);
-        QObject::connect(weaponEdit, &QLineEdit::returnPressed, weaponEdit, [weaponEdit]() { weaponEdit->clearFocus(); });
-        QObject::connect(recordBtn, &QPushButton::clicked, this, [this, weaponCombo, weaponEdit, recordBtn, recoilPctSpin, weaponKey]() {
-            weaponEdit->clearFocus();
-            if (recoilRecorder_.active()) {
-                const RecoilRecorder::Result r = recoilRecorder_.stop();
-                recordBtn->setText("Enregistrer le recul");
-                weaponCombo->setEnabled(true);
-                if (r.speed <= 0.0) {
-                    logMessage(QString("[Recul] %1 chargeur(s), %2 concordant(s) : il en faut 2. Valeur inchangee, recommencez.")
-                                   .arg(r.takes).arg(r.used));
-                    return;
-                }
-                const double pct = RecoilRecorder::stickFor(readCalibration(), r.speed);
-                if (pct < 0.0) {
-                    logMessage(QString("[Recul] %1 px/s : hors calibration (faites 'Calibrer le stick'). Valeur inchangee.")
-                                   .arg(r.speed, 0, 'f', 0));
-                    return;
-                }
-                logMessage(QString("[Recul] %1 : %2 px/s sur %3 chargeur(s) -> %4 %")
-                               .arg(weaponKey(weaponCombo->currentText())).arg(r.speed, 0, 'f', 0).arg(r.used).arg(pct, 0, 'f', 1));
-                recoilPctSpin->setValue(pct); // enregistre dans armes.json et envoie au Titan Two
-                return;
-            }
-            if (stickCalibrator_.active()) {
-                logMessage("[Recul] Attendez la fin de la calibration.");
-                return;
-            }
-            const QString weapon = weaponEdit->text().trimmed();
-            if (weapon.isEmpty()) {
-                logMessage("[Recul] Saisissez d'abord le nom de l'arme.");
-                return;
-            }
-            const auto dir = getExecutableDir() / "recoil";
-            recoilRecorder_.start(weapon.toStdString(), dir);
-            recordBtn->setText("Arreter l'enregistrement");
-            weaponCombo->setEnabled(false);
-            logMessage(QString("[Recul] Enregistrement : tirez sans toucher au stick. Dossier : %1")
-                           .arg(QString::fromStdString(dir.u8string())));
-        });
-
-        auto *calibBtn = new QPushButton("Calibrer le stick", aimSec);
-        calibBtn->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(calibBtn);
-        auto *calibTimer = new QTimer(calibBtn);
-        QObject::connect(calibTimer, &QTimer::timeout, calibBtn, [this, calibBtn, calibTimer]() {
-            if (!stickCalibrator_.active()) {
-                calibBtn->setText("Calibrer le stick");
-                calibTimer->stop();
-            }
-        });
-        QObject::connect(calibBtn, &QPushButton::clicked, this, [this, calibBtn, calibTimer]() {
-            if (stickCalibrator_.active()) {
-                stickCalibrator_.cancel();
-                logMessage("[Calib] Annulee.");
-                return;
-            }
-            if (recoilRecorder_.active()) {
-                logMessage("[Calib] Arretez d'abord l'enregistrement.");
-                return;
-            }
-            stickCalibrator_.start(getExecutableDir() / "recoil");
-            calibBtn->setText("Annuler la calibration");
-            calibTimer->start(200);
-            logMessage("[Calib] Dans 5 s : face au mur, maintenez L2 et ne touchez pas au stick (environ 17 s).");
-        });
-
         auto *roiSep = new QFrame(aimSec);
         roiSep->setFrameShape(QFrame::HLine);
         roiSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
@@ -2117,6 +1827,29 @@ public:
         aimLay->addLayout(roiPresetRow);
 
         sectionsLayout->addWidget(aimSec);
+
+        // ── Section ANTI-RECUL : armes, enregistrement, calibration ──
+        auto *recoilSec = new CollapsibleSection("ARMES", "#ef4444", false, codPage);
+        auto *recoilLay = recoilSec->contentLayout();
+
+        // Anti-recul par arme (interface dans recoil_panel.hpp)
+        recoilPanel_ = new RecoilPanel(recoilRecorder_, stickCalibrator_, recoilPct_, recoilXPct_, rapidFire_, getExecutableDir() / "recoil",
+                                          settingsFilePath(), [this](const QString &m) { logMessage(m); },
+                                          [this]() { return readWeaponName(); }, recoilSec);
+        recoilPanel_->setNotify([this](const QString &name, bool applied) {
+            showNotice(applied ? QString("La courbe de \"%1\" est appliquée").arg(name)
+                               : QString("Aucune courbe pour \"%1\"").arg(name));
+        });
+        recoilPanel_->setGuide([this](const QString &text, int ms) { showGuide(text, ms); });
+        recoilLay->addWidget(recoilPanel_);
+
+        // ── Calibration du stick droit : globale, indépendante des armes ──
+        auto *stickSec = new CollapsibleSection("STICK DROIT", "#a855f7", false, codPage);
+        stickSec->contentLayout()->addWidget(recoilPanel_->calibrationBox());
+        sectionsLayout->addWidget(stickSec);
+
+        sectionsLayout->addWidget(recoilSec);
+
 
         // ── Section 2 (CoD MW4) : CROSSHAIR CONFIGURATION ──
         auto *crossSec = new CollapsibleSection("CROSSHAIR CONFIGURATION", "#38bdf8", false, codPage);
@@ -2408,6 +2141,30 @@ public:
             refreshHudTexture();
         });
 
+        noticeTimer_ = new QTimer(this);
+        noticeTimer_->setSingleShot(true);
+        QObject::connect(noticeTimer_, &QTimer::timeout, this, [this]() {
+            noticeVisible_ = false;
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+        });
+        dispLay->addWidget(new NoticePanel(
+            settingsFilePath(),
+            [this](const NoticeConfig &cfg) {
+                noticeCfg_ = cfg;
+                zoneX_ = cfg.zoneX;
+                zoneY_ = cfg.zoneY;
+                zoneW_ = cfg.zoneW;
+                showZone_ = cfg.showZone;
+                if (!cfg.enabled) noticeVisible_ = false;
+                noticePosition_ = cfg.position;
+                weaponOcr_.setZone(cfg.zoneX, cfg.zoneY, cfg.zoneW);
+                overlayDirty_ = true;
+                dispCv_.notify_one();
+            },
+            [this]() { showNotice("La courbe de \"TEST\" est appliquée"); },
+            [this]() { return readWeaponName(); }, dispSec));
+
         sectionsLayout->addWidget(dispSec);
         sectionsLayout->addStretch(1);
         gameConfigStack_->addWidget(codPage);
@@ -2672,39 +2429,6 @@ protected:
     }
 
 private:
-    QString recoilFilePath(const char *name) const {
-        return QString::fromStdString((getExecutableDir() / "recoil" / name).u8string());
-    }
-
-    // recoil/armes.json : { "VEL_46": { "recul_y": 21.5 } }
-    QJsonObject readWeapons() const {
-        QFile f(recoilFilePath("armes.json"));
-        if (!f.open(QIODevice::ReadOnly)) return {};
-        return QJsonDocument::fromJson(f.readAll()).object();
-    }
-
-    void writeWeapon(const QString &name, double pct) {
-        QJsonObject all = readWeapons();
-        all.insert(name, QJsonObject{{"recul_y", std::round(pct * 10.0) / 10.0}});
-        std::error_code ec;
-        std::filesystem::create_directories(getExecutableDir() / "recoil", ec);
-        QFile f(recoilFilePath("armes.json"));
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) || f.write(QJsonDocument(all).toJson()) < 0) {
-            logMessage("[Recul] ERREUR : ecriture de armes.json impossible.");
-        }
-    }
-
-    std::vector<std::pair<double, double>> readCalibration() const {
-        std::vector<std::pair<double, double>> out;
-        QFile f(recoilFilePath("calibration.json"));
-        if (!f.open(QIODevice::ReadOnly)) return out;
-        for (const auto &row : QJsonDocument::fromJson(f.readAll()).object().value("paliers").toArray()) {
-            const QJsonArray a = row.toArray();
-            out.emplace_back(a.at(0).toDouble(), a.at(1).toDouble());
-        }
-        return out;
-    }
-
     QString settingsFilePath() const {
         const auto p = getExecutableDir() / "VectorAim.ini";
         return QString::fromStdString(p.u8string());
@@ -2750,8 +2474,6 @@ private:
         }
         trackingGain_.store(std::clamp(s.value("aim/gain", trackingGain_.load()).toDouble(), 0.25, 2.50));
         chaseBoostEnabled_.store(s.value("aim/chaseBoost", chaseBoostEnabled_.load()).toBool());
-        antiRecoilEnabled_.store(s.value("aim/antiRecoil", antiRecoilEnabled_.load()).toBool());
-        antiRecoilStrength_.store(std::clamp(s.value("aim/antiRecoilStrength", antiRecoilStrength_.load()).toDouble(), 0.20, 2.00));
         tagOffsetXPx_.store(std::clamp(s.value("aim/offsetXPx", tagOffsetXPx_.load()).toDouble(), -100.0, 100.0));
         tagOffsetYPx_.store(std::clamp(s.value("aim/offsetYPx", tagOffsetYPx_.load()).toDouble(), -50.0, 150.0));
         randomAimEnabled_.store(s.value("aim/randomEnabled", randomAimEnabled_.load()).toBool());
@@ -2803,8 +2525,6 @@ private:
         s.setValue("aim/showOverlay", showOverlays_.load());
         s.setValue("aim/gain", trackingGain_.load());
         s.setValue("aim/chaseBoost", chaseBoostEnabled_.load());
-        s.setValue("aim/antiRecoil", antiRecoilEnabled_.load());
-        s.setValue("aim/antiRecoilStrength", antiRecoilStrength_.load());
         s.setValue("aim/offsetXPx", tagOffsetXPx_.load());
         s.setValue("aim/offsetYPx", tagOffsetYPx_.load());
         s.setValue("aim/randomEnabled", randomAimEnabled_.load());
@@ -2936,13 +2656,20 @@ private:
                            : "[Aim] Retour a la fenetre de jeu");
     }
 
+    // Sortie du plein écran : la fenêtre retrouve l'état qu'elle avait (agrandie ou non)
+    void leaveFullScreen() {
+        if (!isFullScreen()) return;
+        if (wasMaximized_) showMaximized();
+        else showNormal();
+    }
+
     void applyViewProfile(int profile) {
         if (profile >= 1 && profile <= 3) {
             lastWindowedProfile_ = profile;
         }
         switch (profile) {
         case 1:
-            if (isFullScreen()) showNormal();
+            leaveFullScreen();
             if (configPanel_) {
                 configPanel_->setFixedWidth(320);
                 configPanel_->show();
@@ -2954,7 +2681,7 @@ private:
             logMessage("[IHM] Profil 1 : Tous les panels");
             break;
         case 2:
-            if (isFullScreen()) showNormal();
+            leaveFullScreen();
             if (configPanel_) {
                 configPanel_->setFixedWidth(320);
                 configPanel_->show();
@@ -2963,7 +2690,7 @@ private:
             logMessage("[IHM] Profil 2 : Jeu + Configuration (sans logs)");
             break;
         case 3:
-            if (isFullScreen()) showNormal();
+            leaveFullScreen();
             if (configPanel_) configPanel_->hide();
             if (logPanel_) logPanel_->hide();
             logMessage("[IHM] Profil 3 : Fenetre de jeu seule");
@@ -2971,7 +2698,10 @@ private:
         case 4:
             if (configPanel_) configPanel_->hide();
             if (logPanel_) logPanel_->hide();
-            if (!isFullScreen()) showFullScreen();
+            if (!isFullScreen()) {
+                wasMaximized_ = isMaximized();
+                showFullScreen();
+            }
             logMessage("[IHM] Profil 4 : Plein ecran");
             break;
         default:
@@ -3143,6 +2873,61 @@ private:
         dispCv_.notify_one();
     }
 
+    QString readWeaponName() {
+        return QString::fromStdString(weaponOcr_.read(getExecutableDir() / "tessdata"));
+    }
+
+    // Message au changement d'arme, selon les réglages d'affichage (thread UI)
+    void showNotice(const QString &text) {
+        if (noticeCfg_.enabled) showMessage(text, noticeCfg_.position, 22, noticeCfg_.opacity, 3000);
+    }
+
+    // Consigne au centre de la vidéo, toujours affichée ; ms = 0 efface
+    void showGuide(const QString &text, int ms) {
+        if (ms > 0) {
+            showMessage(text, 6, 34, 100, ms);
+        } else {
+            noticeTimer_->stop();
+            noticeVisible_ = false;
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+        }
+    }
+
+    void showMessage(const QString &text, int position, int fontPx, int opacity, int ms) {
+        QFont font("Segoe UI");
+        font.setPixelSize(fontPx);
+        font.setBold(true);
+        const QFontMetrics fm(font);
+        const int w = fm.horizontalAdvance(text) + fontPx * 2;
+        const int h = fm.height() + fontPx;
+
+        QImage img(w, h, QImage::Format_ARGB32);
+        img.fill(Qt::transparent);
+        QPainter p(&img);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+        p.setOpacity(opacity / 100.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(10, 14, 20, 210));
+        p.drawRoundedRect(QRectF(0, 0, w, h), 8.0, 8.0);
+        p.setFont(font);
+        p.setPen(noticeCfg_.color);
+        p.drawText(img.rect(), Qt::AlignCenter, text);
+        p.end();
+
+        {
+            std::lock_guard<std::mutex> lk(hudMutex_);
+            noticeImg_ = std::move(img);
+        }
+        noticePosition_ = position;
+        noticeDirty_ = true;
+        noticeVisible_ = true;
+        noticeTimer_->start(ms);
+        overlayDirty_ = true;
+        dispCv_.notify_one();
+    }
+
     void annonce(const QString &msg) {
         std::lock_guard<std::mutex> verrou(mutex_);
         statusRecu_ = msg;
@@ -3255,11 +3040,30 @@ private:
                 }
             }
 
+            if (noticeDirty_.exchange(false)) {
+                QImage notice;
+                {
+                    std::lock_guard<std::mutex> lk(hudMutex_);
+                    notice = noticeImg_;
+                }
+                if (!notice.isNull()) {
+                    renderer.uploadToastBgra(notice.constBits(), notice.width(), notice.height(),
+                                             static_cast<int>(notice.bytesPerLine()));
+                    needRedraw = true;
+                }
+            }
+
             if (!needRedraw || testPreviewActive_.load()) continue;
 
             // Construit les lignes GPU (ROI carré/rond + boîtes + cibles) et les badges ALLY / ENEMY si activés
             lineVerts.clear();
             overlayLabels.clear();
+            // Cadre de la zone lue par l'OCR (pendant son réglage)
+            if (showZone_.load() && vidW > 0 && vidH > 0) {
+                const cv::Rect zone(vidW * zoneX_.load() / 1920, vidH * zoneY_.load() / 1080,
+                                    vidW * zoneW_.load() / 1920, vidH * 32 / 1080);
+                addThickRectLines(lineVerts, zone, vidW, vidH, 1.0f, 0.9f, 0.1f, 1.0f);
+            }
             if (showOverlays_.load() && vidW > 0 && vidH > 0) {
                 AimOverlayConfig aimCfg;
                 {
@@ -3348,7 +3152,7 @@ private:
             }
 
             const auto r0 = std::chrono::steady_clock::now();
-            renderer.renderAndPresent(lineVerts, overlayLabels, hudVisibleAtomic_.load(), hudPositionAtomic_.load(), vsync_.load());
+            renderer.renderAndPresent(lineVerts, overlayLabels, hudVisibleAtomic_.load(), hudPositionAtomic_.load(), vsync_.load(), noticeVisible_.load(), noticePosition_.load());
             const auto r1 = std::chrono::steady_clock::now();
             lastRenderMs = std::chrono::duration<double, std::milli>(r1 - r0).count();
 
@@ -3711,8 +3515,6 @@ private:
         std::vector<cv::Rect> cachedPersonnes;
         SmoothDiskOscillator randOsc;
         auto lastRandTime = std::chrono::steady_clock::now();
-        VisualAntiRecoil antiRecoil;
-        auto lastRecoilTime = std::chrono::steady_clock::now();
 
         auto getTestRotate = [&]() -> std::pair<bool, double> {
             const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3819,6 +3621,9 @@ private:
             const int frameW = slot.width;
             const int frameH = slot.height;
             if (slot.data.empty() || frameW <= 0 || frameH <= 0) continue;
+
+            // Zone du nom d'arme gardée pour l'OCR (copie 2 fois par seconde, lecture à la demande)
+            weaponOcr_.offer(slot.isNv12 ? cv::Mat(frameH, frameW, CV_8UC1, const_cast<uint8_t *>(slot.data.data)) : slot.data);
 
             // Enregistrement du recul : mesure sur l'image native, indépendante du mode ROI / FULL
             if (recoilRecorder_.active()) {
@@ -4269,9 +4074,7 @@ private:
                 wasLocked = false;
             }
 
-            // Anti-recul visuel (analyse de la montée verticale & dérive horizontale du réticule sur le plan Y 640x360)
-            double recoilRx = 0.0;
-            double recoilRy = 0.0;
+            // Enregistrement / calibration du recul : aucun tracking envoyé pendant la mesure
             const bool recording = recoilRecorder_.active();
             const bool calibrating = stickCalibrator_.active();
             double calibRy = 0.0;
@@ -4284,27 +4087,11 @@ private:
                 calibRy = calib.ry;
                 if (!calib.message.empty()) logMessage(QString::fromStdString(calib.message));
             }
-            if (antiRecoilEnabled_.load() && !recording && !calibrating && recoilPct_.load() <= 0.0) {
-                const auto nowRec = std::chrono::steady_clock::now();
-                const double dtRec = std::chrono::duration<double>(nowRec - lastRecoilTime).count();
-                lastRecoilTime = nowRec;
-                if (slot.isNv12 && !roiActif_ && !fullNv12Small.empty()) {
-                    const int smallW = fullNv12Small.cols;
-                    const int smallH = (fullNv12Small.rows * 2) / 3;
-                    const cv::Mat ySmall(smallH, smallW, CV_8UC1, fullNv12Small.data);
-                    std::tie(recoilRx, recoilRy) = antiRecoil.update(ySmall, true, dtRec, antiRecoilStrength_.load());
-                } else {
-                    std::tie(recoilRx, recoilRy) = antiRecoil.update(frameInfer, false, dtRec, antiRecoilStrength_.load());
-                }
-            } else {
-                antiRecoil.reset();
-                lastRecoilTime = std::chrono::steady_clock::now();
-            }
 
             const auto [testActive, testRemSec] = getTestRotate();
             int written = 0;
-            double sentRx = titan::clampStick(smoothRx + recoilRx);
-            double sentRy = titan::clampStick(smoothRy + recoilRy);
+            double sentRx = titan::clampStick(smoothRx);
+            double sentRy = titan::clampStick(smoothRy);
             if (recording) {
                 // Aucune correction pendant la mesure : on veut le recul de l'arme seul
                 sentRx = 0.0;
@@ -4329,9 +4116,11 @@ private:
                 std::cerr << "[Test HID] Fin rotation droite (reset {1.0, 0.0})\n";
             } else {
                 // Toujours cv_flag=1.0 pour garantir la remise à zéro (0.0, 0.0) même avec input_test.gpc
-                // 4e valeur : recul de l'arme, appliqué par le script quand L2 + R2 sont maintenus
+                // 4e et 5e valeurs : recul vertical et horizontal de l'arme, appliqué par le script quand L2 + R2 sont maintenus
                 const double recul = (recording || calibrating) ? 0.0 : recoilPct_.load();
-                written = t2.send({1.0, sentRx, sentRy, recul});
+                const double reculX = (recording || calibrating) ? 0.0 : recoilXPct_.load();
+                const double rapide = (!calibrating && rapidFire_.load()) ? 1.0 : 0.0;
+                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide});
             }
 
             // 4) APRÈS envoi Titan Two : body.vam uniquement si l'overlay visuel est actif (1 frame sur 2)
@@ -4524,6 +4313,7 @@ private:
     std::atomic<bool> testPreviewActive_{false};
     int lastUiT2State_ = -1;
     int lastWindowedProfile_ = 1;
+    bool wasMaximized_ = true; // état de la fenêtre avant le plein écran
     QString lastUiCapKey_;
     std::atomic<bool> t2ConnectedAtomic_{false};
     std::atomic<bool> captureConnectedAtomic_{false};
@@ -4588,11 +4378,18 @@ private:
     std::atomic<bool> trackingActif_{true}; // Tracking tag ENEMY -> Titan Two (touche G pour ON/OFF)
     std::atomic<double> trackingGain_{1.0}; // Multiplicateur vitesse en direct (Flèche Haut/Bas ou +/-)
     std::atomic<bool> chaseBoostEnabled_{true}; // Boost de poursuite + plafond 100 % sur cibles proches rapides
+    std::atomic<double> recoilXPct_{0.0}; // compensation horizontale (- = gauche)
+    std::atomic<bool> rapidFire_{false};  // tir rapide de l'arme active
     std::atomic<double> recoilPct_{0.0}; // % de stick envoyé au script Titan Two
+    WeaponOcr weaponOcr_;
+    RecoilPanel *recoilPanel_ = nullptr;
+    NoticeConfig noticeCfg_;
+    QImage noticeImg_; // protégé par hudMutex_
+    QTimer *noticeTimer_ = nullptr;
+    std::atomic<bool> noticeDirty_{false}, noticeVisible_{false}, showZone_{false};
+    std::atomic<int> noticePosition_{1}, zoneX_{1620}, zoneY_{990}, zoneW_{162};
     RecoilRecorder recoilRecorder_;
     StickCalibrator stickCalibrator_;
-    std::atomic<bool> antiRecoilEnabled_{false}; // Anti-recul automatique par corrélation de phase visuelle
-    std::atomic<double> antiRecoilStrength_{1.0}; // Multiplicateur force anti-recul (0.20x..2.00x)
     std::atomic<double> tagOffsetXPx_{kTagAimOffsetXPx}; // Décalage horizontal par rapport au centre du tag en pixels
     std::atomic<double> tagOffsetYPx_{kTagAimOffsetPx}; // Décalage sous le bas du tag en pixels (Flèche Gauche/Droite)
     std::atomic<bool> randomAimEnabled_{false};             // Mode tir aléatoire (oscillation fluide dans une zone)
@@ -4690,7 +4487,7 @@ int main(int argc, char *argv[]) {
     }
 
     Fenetre fenetre(camIndex, titanIndex, gpuIndex);
-    fenetre.show();
+    fenetre.showMaximized(); // fenêtre Windows agrandie, panneaux visibles
     const int rc = app.exec();
 #ifdef _WIN32
     timeEndPeriod(1);

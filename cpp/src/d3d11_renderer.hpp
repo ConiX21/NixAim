@@ -288,6 +288,37 @@ public:
         }
     }
 
+    void uploadToastBgra(const uint8_t *bgraData, int width, int height, int stepBytes) {
+        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0) return;
+        if (toastW_ != width || toastH_ != height || !texToast_) {
+            if (srvToast_) { srvToast_->Release(); srvToast_ = nullptr; }
+            if (texToast_) { texToast_->Release(); texToast_ = nullptr; }
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = static_cast<UINT>(width);
+            td.Height = static_cast<UINT>(height);
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DYNAMIC;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, &texToast_))) return;
+            if (FAILED(device_->CreateShaderResourceView(texToast_, nullptr, &srvToast_))) return;
+            toastW_ = width;
+            toastH_ = height;
+        }
+        D3D11_MAPPED_SUBRESOURCE map{};
+        if (SUCCEEDED(ctx_->Map(texToast_, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+            auto *dst = static_cast<uint8_t *>(map.pData);
+            const size_t rowBytes = static_cast<size_t>(width) * 4;
+            for (int y = 0; y < height; ++y) {
+                std::memcpy(dst + y * map.RowPitch, bgraData + static_cast<size_t>(y) * stepBytes, rowBytes);
+            }
+            ctx_->Unmap(texToast_, 0);
+        }
+    }
+
     void uploadLabelBgra(int kind, const uint8_t *bgraData, int width, int height, int stepBytes) {
         if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0 || kind < 0 || kind >= kNumLabels) return;
         if (labelW_[kind] != width || labelH_[kind] != height || !texLabel_[kind]) {
@@ -323,7 +354,9 @@ public:
                           const std::vector<D3DOverlayLabel> &labels,
                           bool drawHud,
                           int hudPosition,
-                          bool vsync) {
+                          bool vsync,
+                          bool drawToast = false,
+                          int toastPosition = 1) {
         if (!ctx_ || !rtv_ || !swapChain_) return;
 
         const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -426,18 +459,22 @@ public:
         }
 
         // 3) Overlay Affichage positionnable (FPS / vitesse cam) dans la zone vidéo (0 fenêtre enfant -> Direct Flip actif !)
-        if (drawHud && srvHud_ && hudW_ > 0 && hudH_ > 0) {
+        const auto drawSprite = [&](ID3D11ShaderResourceView *sprite, int spriteW, int spriteH, int position, float shiftY) {
             const float baseX = (vidW_ > 0 && vidH_ > 0) ? vp.TopLeftX : 0.0f;
             const float baseY = (vidW_ > 0 && vidH_ > 0) ? vp.TopLeftY : 0.0f;
             const float baseW = (vidW_ > 0 && vidH_ > 0) ? vp.Width    : static_cast<float>(fbW_);
             const float baseH = (vidW_ > 0 && vidH_ > 0) ? vp.Height   : static_cast<float>(fbH_);
             const float margin = 12.0f;
-            const float hw = std::min(static_cast<float>(hudW_), std::max(1.0f, baseW - margin * 2.0f));
-            const float hh = std::min(static_cast<float>(hudH_), std::max(1.0f, baseH - margin * 2.0f));
+            const float hw = std::min(static_cast<float>(spriteW), std::max(1.0f, baseW - margin * 2.0f));
+            const float hh = std::min(static_cast<float>(spriteH), std::max(1.0f, baseH - margin * 2.0f));
 
             float hx = baseX + margin;
             float hy = baseY + margin;
-            switch (hudPosition) {
+            switch (position) {
+            case 6: // Centre de l'écran (consignes)
+                hx = baseX + (baseW - hw) * 0.5f;
+                hy = baseY + (baseH - hh) * 0.5f;
+                break;
             case 0: // Haut-Gauche
                 hx = baseX + margin;
                 hy = baseY + margin;
@@ -466,6 +503,8 @@ public:
                 break;
             }
 
+            if (position != 6) hy += (position >= 3 ? -shiftY : shiftY);
+
             D3D11_VIEWPORT hudVp{};
             hudVp.TopLeftX = std::max(0.0f, hx);
             hudVp.TopLeftY = std::max(0.0f, hy);
@@ -483,10 +522,17 @@ public:
             ctx_->VSSetShader(vsQuad_, nullptr, 0);
             ctx_->PSSetShader(psBgra_, nullptr, 0);
             ctx_->PSSetSamplers(0, 1, &sampler_);
-            ctx_->PSSetShaderResources(0, 1, &srvHud_);
+            ctx_->PSSetShaderResources(0, 1, &sprite);
             ctx_->Draw(4, 0);
             ID3D11ShaderResourceView *nullSrv[1] = {nullptr};
             ctx_->PSSetShaderResources(0, 1, nullSrv);
+        };
+        const bool hudShown = drawHud && srvHud_ && hudW_ > 0 && hudH_ > 0;
+        if (hudShown) drawSprite(srvHud_, hudW_, hudH_, hudPosition, 0.0f);
+        if (drawToast && srvToast_ && toastW_ > 0 && toastH_ > 0) {
+            // Même emplacement que les FPS : le message se place à côté, sans les masquer
+            const float shift = (hudShown && toastPosition == hudPosition) ? static_cast<float>(hudH_) + 8.0f : 0.0f;
+            drawSprite(srvToast_, toastW_, toastH_, toastPosition, shift);
         }
 
         if (vsync) {
@@ -507,6 +553,9 @@ public:
         }
         safeRelease(srvHud_);
         safeRelease(texHud_);
+        safeRelease(srvToast_);
+        safeRelease(texToast_);
+        toastW_ = toastH_ = 0;
         safeRelease(srvBgra_);
         safeRelease(texBgra_);
         safeRelease(srvUV_);
@@ -760,6 +809,11 @@ private:
     ID3D11ShaderResourceView *srvHud_ = nullptr;
     int hudW_ = 0;
     int hudH_ = 0;
+
+    ID3D11Texture2D *texToast_ = nullptr;
+    ID3D11ShaderResourceView *srvToast_ = nullptr;
+    int toastW_ = 0;
+    int toastH_ = 0;
 };
 
 #endif // _WIN32

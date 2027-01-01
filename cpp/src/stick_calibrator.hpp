@@ -34,6 +34,7 @@ public:
         std::filesystem::create_directories(dir, ec);
         path_ = dir / "calibration.json";
         startT_ = -1.0;
+        succeeded_.store(false);
         tracker_.reset();
         for (auto &v : speeds_) v.clear();
         for (auto &img : shots_) img.release();
@@ -47,6 +48,22 @@ public:
     }
 
     bool active() const { return active_.load(); }
+
+    // Vrai si la dernière calibration terminée a été enregistrée
+    bool succeeded() const { return succeeded_.load(); }
+
+    // Avancement pour l'affichage : secondes restantes, et si l'on est encore dans le compte à rebours
+    struct Progress {
+        bool countdown;
+        int seconds;
+    };
+    Progress progress() {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const double el = startT_ < 0.0 ? 0.0 : prevT_ - startT_;
+        const double total = kCountdownSec + double(kLevels.size()) * (2.0 * kStepSec + kPauseSec);
+        const bool countdown = el < kCountdownSec;
+        return {countdown, static_cast<int>(std::ceil(std::max(0.0, (countdown ? kCountdownSec : total) - el)))};
+    }
 
     // Thread de traitement : plan gris natif (ou BGR) + heure de capture.
     Output update(const cv::Mat &frame, double tSec) {
@@ -75,8 +92,8 @@ public:
         const size_t level = static_cast<size_t>(el / cycle);
         if (level >= kLevels.size()) {
             writeDiagnostic();
-            active_.store(false);
             out.message = finish();
+            active_.store(false);
             return out;
         }
 
@@ -147,12 +164,15 @@ private:
             msg += row;
         }
         f << "  ]\n}\n";
+        f.flush();
+        succeeded_.store(f.good());
         if (!f.good()) return "[Calib] ERREUR : ecriture impossible de calibration.json.";
         return msg;
     }
 
     std::mutex mutex_;
     std::atomic<bool> active_{false};
+    std::atomic<bool> succeeded_{false};
     std::filesystem::path path_;
     MotionTracker tracker_;
     double startT_ = -1.0, prevT_ = 0.0;
