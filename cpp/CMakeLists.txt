@@ -23,6 +23,7 @@ add_executable(VectorAim
     src/main.cpp
     src/d3d11_renderer.hpp
     src/elgato_mf.hpp
+    src/model_crypto.hpp
     src/titan_hid.hpp
     src/yolo.hpp
 )
@@ -39,7 +40,16 @@ target_link_libraries(VectorAim PRIVATE
 )
 
 if(WIN32)
-    target_link_libraries(VectorAim PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler winmm hid setupapi)
+    target_link_libraries(VectorAim PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler winmm hid setupapi bcrypt)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_link_options(VectorAim PRIVATE $<$<CONFIG:Release>:-s>)
+    endif()
+
+    add_executable(pack_models tools/pack_models.cpp src/model_crypto.hpp)
+    target_link_libraries(pack_models PRIVATE bcrypt)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_link_options(pack_models PRIVATE $<$<CONFIG:Release>:-s>)
+    endif()
 endif()
 
 if(ORT_INCLUDE_DIR AND ORT_LIBRARY)

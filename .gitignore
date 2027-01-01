@@ -33,6 +33,7 @@ cpp/hat_game/
 *.engine
 *.pt
 *.pth
+*.vam
 *.timing
 *.profile
 

@@ -64,3 +64,29 @@ while ($queue.Count -gt 0) {
 }
 
 Write-Host "Deploiement termine dans $buildDir : $copied DLLs copiees, $skipped deja a jour."
+
+# 3) Chiffrement AES-256-GCM des modeles ONNX vers build\models\*.vam (chargement 100% RAM)
+$packer   = Join-Path $buildDir "pack_models.exe"
+$rootDir  = Split-Path -Parent $cppDir
+$modelsDir = Join-Path $buildDir "models"
+$modelPairs = @(
+    @{ Src = (Join-Path $rootDir "yolo26n.onnx");                          Dst = (Join-Path $modelsDir "body.vam") },
+    @{ Src = (Join-Path $rootDir "runs\detect\train-2\weights\best.onnx"); Dst = (Join-Path $modelsDir "tag.vam") }
+)
+
+if (Test-Path $packer) {
+    New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
+    foreach ($pair in $modelPairs) {
+        if (Test-Path $pair.Src) {
+            if (-not (Test-Path $pair.Dst) -or ((Get-Item $pair.Src).LastWriteTimeUtc -gt (Get-Item $pair.Dst).LastWriteTimeUtc)) {
+                & $packer $pair.Src $pair.Dst
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Echec chiffrement modele $($pair.Src)"
+                }
+            } else {
+                Write-Host "[pack_models] Deja a jour : $($pair.Dst)"
+            }
+        }
+    }
+}
+

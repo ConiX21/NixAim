@@ -15,6 +15,7 @@ third_party/
 *.onnx
 *.engine
 *.pt
+*.vam
 *.timing
 *.profile
 

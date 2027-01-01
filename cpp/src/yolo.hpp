@@ -15,6 +15,7 @@
 #ifdef HAVE_ONNXRUNTIME
 #include <filesystem>
 #include <onnxruntime_cxx_api.h>
+#include "model_crypto.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -126,8 +127,25 @@ public:
         }
 
 #ifdef _WIN32
-        const std::wstring wPath = utf8ToWide(modele);
-        session_ = std::make_unique<Ort::Session>(env, wPath.c_str(), opts);
+        const bool isEncrypted = model_crypto::isVamPath(modele);
+        if (isEncrypted) {
+            auto key = model_crypto::deriveLocalKey();
+            std::vector<uint8_t> plainBytes;
+            try {
+                plainBytes = model_crypto::decryptVamToMemory(std::filesystem::u8path(modele), key);
+                model_crypto::secureWipe(key.data(), key.size());
+                session_ = std::make_unique<Ort::Session>(env, plainBytes.data(), plainBytes.size(), opts);
+                model_crypto::secureWipe(plainBytes);
+            } catch (...) {
+                model_crypto::secureWipe(key.data(), key.size());
+                model_crypto::secureWipe(plainBytes);
+                throw;
+            }
+            nomModele_ = std::filesystem::u8path(modele).filename().u8string();
+        } else {
+            const std::wstring wPath = utf8ToWide(modele);
+            session_ = std::make_unique<Ort::Session>(env, wPath.c_str(), opts);
+        }
 #else
         session_ = std::make_unique<Ort::Session>(env, modele.c_str(), opts);
 #endif

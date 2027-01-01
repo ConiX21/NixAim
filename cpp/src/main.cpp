@@ -105,18 +105,24 @@ inline std::filesystem::path getExecutableDir() {
     return std::filesystem::current_path();
 }
 
-inline std::string resolveModelPath(const char *localFile, const char *relFromRoot, const char *compiledFallback) {
+inline std::string resolveModelPath(const char *vamFile,
+                                    const char *localOnnx,
+                                    const char *relFromRoot,
+                                    const char *compiledFallback) {
     const std::filesystem::path exeDir = getExecutableDir();
-    const std::array<std::filesystem::path, 4> candidates = {
-        exeDir / localFile,
-        exeDir / "models" / localFile,
+    const std::array<std::filesystem::path, 6> candidates = {
+        exeDir / "models" / vamFile,
+        exeDir / vamFile,
+        exeDir / "models" / localOnnx,
+        exeDir / localOnnx,
         exeDir / ".." / ".." / relFromRoot,
         std::filesystem::u8path(compiledFallback)
     };
     std::error_code ec;
     for (const auto &p : candidates) {
         if (std::filesystem::exists(p, ec)) {
-            return p.u8string();
+            const auto canon = std::filesystem::weakly_canonical(p, ec);
+            return (ec ? p : canon).u8string();
         }
     }
     return compiledFallback;
@@ -730,8 +736,8 @@ private:
         std::unique_ptr<Yolo> yoloBody;
         std::unique_ptr<Yolo> yoloTag;
         try {
-            const std::string bodyModelPath = resolveModelPath("yolo26n.onnx", "yolo26n.onnx", MODEL_BODY);
-            const std::string tagModelPath  = resolveModelPath("best.onnx", "runs/detect/train-2/weights/best.onnx", MODEL_TAG);
+            const std::string bodyModelPath = resolveModelPath("body.vam", "yolo26n.onnx", "yolo26n.onnx", MODEL_BODY);
+            const std::string tagModelPath  = resolveModelPath("tag.vam", "best.onnx", "runs/detect/train-2/weights/best.onnx", MODEL_TAG);
 
             yoloBody = std::make_unique<Yolo>(bodyModelPath, kModelSize);
             yoloBody->seuil = kConfBody;
