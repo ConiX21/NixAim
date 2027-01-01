@@ -12,6 +12,14 @@
 
 class WeaponStore {
 public:
+    // Réglages de visée propres à une arme (gain 0 = jamais réglés : les réglages généraux s'appliquent)
+    struct Aim {
+        double gain = 0.0;     // vitesse du tracking
+        bool autoFire = false;
+        int radius = 25;       // marge de tir (px)
+        int burst = 350;       // durée minimale de la rafale (ms)
+    };
+
     struct Weapon {
         double recoil = 0.0; // % de stick
         double speed = 0.0;  // px/s mesurés (0 = valeur non mesurée)
@@ -20,6 +28,8 @@ public:
         double recoilX = 0.0; // % de stick horizontal (- = vers la gauche)
         double speedX = 0.0;  // dérive mesurée (px/s, + = droite)
         bool rapid = false;   // tir rapide : le Titan Two répète la gâchette
+        QString type;         // "" = arme automatique, "pistolet" ou "sniper" (sans recul)
+        Aim aim;
     };
 
     explicit WeaponStore(QString path) : path_(std::move(path)) {}
@@ -31,18 +41,29 @@ public:
         const QJsonObject o = read().value(name).toObject();
         return {o.value("recul_y").toDouble(), o.value("px_s").toDouble(), o.value("chargeurs").toInt(),
                 o.value("date").toString(), o.value("recul_x").toDouble(), o.value("px_s_x").toDouble(),
-                o.value("tir_rapide").toBool()};
+                o.value("tir_rapide").toBool(), o.value("type").toString(),
+                {o.value("vitesse").toDouble(), o.value("tir_auto").toBool(), o.value("marge_tir").toInt(25),
+                 o.value("rafale_ms").toInt(350)}};
     }
 
     bool put(const QString &name, Weapon w) {
         QJsonObject all = read();
-        all.insert(name, QJsonObject{{"recul_y", std::round(w.recoil * 10.0) / 10.0},
-                                     {"recul_x", std::round(w.recoilX * 10.0) / 10.0},
-                                     {"px_s_x", std::round(w.speedX)},
-                                     {"px_s", std::round(w.speed)},
-                                     {"chargeurs", w.mags},
-                                     {"tir_rapide", w.rapid},
-                                     {"date", QDate::currentDate().toString("yyyy-MM-dd")}});
+        QJsonObject o = all.value(name).toObject(); // les réglages de visée non fournis sont conservés
+        o.insert("recul_y", std::round(w.recoil * 10.0) / 10.0);
+        o.insert("recul_x", std::round(w.recoilX * 10.0) / 10.0);
+        o.insert("px_s_x", std::round(w.speedX));
+        o.insert("px_s", std::round(w.speed));
+        o.insert("chargeurs", w.mags);
+        o.insert("tir_rapide", w.rapid);
+        o.insert("type", w.type);
+        o.insert("date", QDate::currentDate().toString("yyyy-MM-dd"));
+        if (w.aim.gain > 0.0) {
+            o.insert("vitesse", std::round(w.aim.gain * 100.0) / 100.0);
+            o.insert("tir_auto", w.aim.autoFire);
+            o.insert("marge_tir", w.aim.radius);
+            o.insert("rafale_ms", w.aim.burst);
+        }
+        all.insert(name, o);
         return write(all);
     }
 

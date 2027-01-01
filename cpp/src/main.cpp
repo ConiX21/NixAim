@@ -62,6 +62,7 @@
 #include "weapon_ocr.hpp"
 #include "notice_panel.hpp"
 #include "ui_kit.hpp"
+#include "motion_predict.hpp"
 #include <mmsystem.h>
 #include <dwmapi.h>
 #endif
@@ -938,6 +939,7 @@ public:
         // 2) Panel de configuration (droite, largeur fixe non redimensionnable, scroll vertical uniquement)
         games_ = getSupportedGames();
         loadSettings();
+        defaultAim_ = liveAim(); // réglages généraux, utilisés sans arme ou pour une arme jamais réglée
 
         aimPreview_ = new AimTestPreviewWidget(this);
         aimPreview_->setOffset(int(std::round(tagOffsetXPx_.load())), int(std::round(tagOffsetYPx_.load())));
@@ -1409,6 +1411,10 @@ public:
         gainHdr->addStretch(1);
         gainHdr->addWidget(gainValLbl_);
         assistLay->addLayout(gainHdr);
+        aimScopeLbl_ = new QLabel("Vitesse et tir automatique : réglages généraux", aimSec);
+        aimScopeLbl_->setObjectName("muted");
+        aimScopeLbl_->setWordWrap(true);
+        assistLay->addWidget(aimScopeLbl_);
 
         gainSlider_ = new QSlider(Qt::Horizontal, aimSec);
         gainSlider_->setRange(25, 200);
@@ -1418,9 +1424,10 @@ public:
 
         QObject::connect(gainSlider_, &QSlider::valueChanged, this, [this](int val) {
             setTrackingGain(val / 100.0, false);
+            if (!gainSlider_->isSliderDown()) aimEdited(); // clic ou molette, sans glisser
         });
         QObject::connect(gainSlider_, &QSlider::sliderReleased, this, [this]() {
-            saveSettings();
+            aimEdited();
             logMessage(QString("[Aim] Vitesse tracking : %1x").arg(trackingGain_.load(), 0, 'f', 2));
         });
 
@@ -1441,6 +1448,101 @@ public:
             logMessage(QString("[Aim] Boost poursuite : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
         });
         assistLay->addWidget(chaseBoostCheck);
+
+        auto *lagRow = new QHBoxLayout();
+        auto *lagLbl = new QLabel("Anticipation du retard", aimSec);
+        lagLbl->setObjectName("muted");
+        auto *lagVal = new QLabel(QString("%1 ms").arg(latencyMs_.load()), aimSec);
+        lagVal->setObjectName("value");
+        lagRow->addWidget(lagLbl);
+        lagRow->addStretch(1);
+        lagRow->addWidget(lagVal);
+        assistLay->addLayout(lagRow);
+        auto *lagSlider = new QSlider(Qt::Horizontal, aimSec);
+        lagSlider->setRange(0, 150);
+        lagSlider->setValue(latencyMs_.load());
+        lagSlider->setFocusPolicy(Qt::NoFocus);
+        lagSlider->setToolTip("Le viseur dépasse ou tourne autour : augmentez. Il s'arrête avant la cible ou traîne : diminuez.");
+        assistLay->addWidget(lagSlider);
+        QObject::connect(lagSlider, &QSlider::valueChanged, this, [this, lagVal](int v) {
+            latencyMs_.store(v);
+            lagVal->setText(QString("%1 ms").arg(v));
+        });
+        QObject::connect(lagSlider, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
+            logMessage(QString("[Aim] Anticipation du retard : %1 ms").arg(latencyMs_.load()));
+        });
+
+        auto *autoFireCheck = new ToggleSwitch("Tir automatique", aimSec);
+        autoFireCheck->setChecked(autoFire_.load());
+        autoFireCheck->setToolTip("L2 maintenu : tire tant que le viseur est sur le point visé, comme un appui sur R2.");
+        assistLay->addWidget(autoFireCheck);
+
+        auto *fireBox = new QWidget(aimSec);
+        auto *fireLay = new QVBoxLayout(fireBox);
+        fireLay->setContentsMargins(0, 0, 0, 0);
+        fireLay->setSpacing(6);
+        auto *fireRow = new QHBoxLayout();
+        auto *fireLbl = new QLabel("Marge de tir autour du point", fireBox);
+        fireLbl->setObjectName("muted");
+        auto *fireVal = new QLabel(QString("%1 px").arg(autoFireRadiusPx_.load()), fireBox);
+        fireVal->setObjectName("value");
+        fireRow->addWidget(fireLbl);
+        fireRow->addStretch(1);
+        fireRow->addWidget(fireVal);
+        fireLay->addLayout(fireRow);
+        auto *fireSlider = new QSlider(Qt::Horizontal, fireBox);
+        fireSlider->setRange(5, 80);
+        fireSlider->setValue(autoFireRadiusPx_.load());
+        fireSlider->setFocusPolicy(Qt::NoFocus);
+        fireLay->addWidget(fireSlider);
+        auto *burstRow = new QHBoxLayout();
+        auto *burstLbl = new QLabel("Durée minimale de la rafale", fireBox);
+        burstLbl->setObjectName("muted");
+        auto *burstVal = new QLabel(QString("%1 ms").arg(autoFireBurstMs_.load()), fireBox);
+        burstVal->setObjectName("value");
+        burstRow->addWidget(burstLbl);
+        burstRow->addStretch(1);
+        burstRow->addWidget(burstVal);
+        fireLay->addLayout(burstRow);
+        auto *burstSlider = new QSlider(Qt::Horizontal, fireBox);
+        burstSlider->setRange(0, 1500);
+        burstSlider->setSingleStep(50);
+        burstSlider->setValue(autoFireBurstMs_.load());
+        burstSlider->setFocusPolicy(Qt::NoFocus);
+        fireLay->addWidget(burstSlider);
+        QObject::connect(burstSlider, &QSlider::valueChanged, this, [this, burstVal](int v) {
+            autoFireBurstMs_.store(v);
+            burstVal->setText(QString("%1 ms").arg(v));
+        });
+        QObject::connect(burstSlider, &QSlider::sliderReleased, this, [this]() { aimEdited(); });
+        assistLay->addWidget(fireBox);
+        fireBox->setVisible(autoFire_.load());
+
+        QObject::connect(autoFireCheck, &QCheckBox::toggled, this, [this, fireBox](bool on) {
+            autoFire_.store(on);
+            fireBox->setVisible(on);
+            aimEdited();
+            logMessage(QString("[Aim] Tir automatique : %1").arg(on ? "ACTIVE" : "DESACTIVE"));
+        });
+        QObject::connect(fireSlider, &QSlider::valueChanged, this, [this, fireVal](int v) {
+            autoFireRadiusPx_.store(v);
+            fireVal->setText(QString("%1 px").arg(v));
+        });
+        QObject::connect(fireSlider, &QSlider::sliderReleased, this, [this]() { aimEdited(); });
+        showAim_ = [this, autoFireCheck, fireBox, fireSlider, fireVal, burstSlider, burstVal](const WeaponStore::Aim &a) {
+            const QSignalBlocker b1(autoFireCheck), b2(fireSlider), b3(burstSlider);
+            autoFireCheck->setChecked(a.autoFire);
+            autoFireCheck->update();
+            fireBox->setVisible(a.autoFire);
+            fireSlider->setValue(a.radius);
+            fireVal->setText(QString("%1 px").arg(a.radius));
+            burstSlider->setValue(a.burst);
+            burstVal->setText(QString("%1 ms").arg(a.burst));
+            autoFire_.store(a.autoFire);
+            autoFireRadiusPx_.store(a.radius);
+            autoFireBurstMs_.store(a.burst);
+        };
 
 
         // Forme du ROI (Carré / Rond — impacte le rendu ET la détection/tracking)
@@ -1611,6 +1713,17 @@ public:
         });
         recoilPanel_->setGuide([this](const QString &text, int ms) { showGuide(text, ms); });
         weaponLay->addWidget(recoilPanel_);
+        recoilPanel_->setAimHandler(
+            [this](const QString &name, const WeaponStore::Aim *aim) {
+                const WeaponStore::Aim a = aim ? *aim : defaultAim_;
+                setTrackingGain(a.gain, false);
+                if (showAim_) showAim_(a);
+                if (aimScopeLbl_) {
+                    aimScopeLbl_->setText(name.isEmpty() ? QString("Vitesse et tir automatique : réglages généraux")
+                                                         : "Vitesse et tir automatique propres à : " + name);
+                }
+            },
+            [this]() { return liveAim(); });
 
         // Calibration du stick droit : globale, indépendante des armes
         ui::card("Stick droit", weaponTab)->addWidget(recoilPanel_->calibrationBox());
@@ -1979,6 +2092,7 @@ public:
                 if (!cfg.enabled) noticeVisible_ = false;
                 noticePosition_ = cfg.position;
                 weaponOcr_.setZone(cfg.zoneX, cfg.zoneY, cfg.zoneW);
+                recoilRecorder_.setNameZone(cfg.zoneX, cfg.zoneY);
                 overlayDirty_ = true;
                 dispCv_.notify_one();
             },
@@ -2113,6 +2227,7 @@ public:
         hudTimer->start(100);
 
         lecteur_ = std::thread([this] { workerLoop(); });
+        weaponNameThread_ = std::thread([this] { weaponNameLoop(); });
     }
 
     ~Fenetre() override {
@@ -2125,6 +2240,9 @@ public:
         }
         if (lecteur_.joinable()) {
             lecteur_.join();
+        }
+        if (weaponNameThread_.joinable()) {
+            weaponNameThread_.join();
         }
         if (captureThread_.joinable()) {
             captureThread_.join();
@@ -2319,6 +2437,10 @@ private:
         chaseBoostEnabled_.store(s.value("aim/chaseBoost", chaseBoostEnabled_.load()).toBool());
         proportionalAim_.store(s.value("aim/proportional", proportionalAim_.load()).toBool());
         aimBodyPct_.store(std::clamp(s.value("aim/bodyPct", aimBodyPct_.load()).toInt(), 0, 100));
+        autoFire_.store(s.value("aim/autoFire", autoFire_.load()).toBool());
+        latencyMs_.store(std::clamp(s.value("aim/latencyMs", latencyMs_.load()).toInt(), 0, 150));
+        autoFireBurstMs_.store(std::clamp(s.value("aim/autoFireBurstMs", autoFireBurstMs_.load()).toInt(), 0, 1500));
+        autoFireRadiusPx_.store(std::clamp(s.value("aim/autoFireRadiusPx", autoFireRadiusPx_.load()).toInt(), 5, 80));
         tagOffsetXPx_.store(std::clamp(s.value("aim/offsetXPx", tagOffsetXPx_.load()).toDouble(), -100.0, 100.0));
         tagOffsetYPx_.store(std::clamp(s.value("aim/offsetYPx", tagOffsetYPx_.load()).toDouble(), -50.0, 150.0));
         randomAimEnabled_.store(s.value("aim/randomEnabled", randomAimEnabled_.load()).toBool());
@@ -2368,10 +2490,14 @@ private:
         }
         s.setValue("aim/enabled", trackingActif_.load());
         s.setValue("aim/showOverlay", showOverlays_.load());
-        s.setValue("aim/gain", trackingGain_.load());
+        s.setValue("aim/gain", defaultAim_.gain);
         s.setValue("aim/chaseBoost", chaseBoostEnabled_.load());
         s.setValue("aim/proportional", proportionalAim_.load());
         s.setValue("aim/bodyPct", aimBodyPct_.load());
+        s.setValue("aim/autoFire", defaultAim_.autoFire);
+        s.setValue("aim/latencyMs", latencyMs_.load());
+        s.setValue("aim/autoFireBurstMs", defaultAim_.burst);
+        s.setValue("aim/autoFireRadiusPx", defaultAim_.radius);
         s.setValue("aim/offsetXPx", tagOffsetXPx_.load());
         s.setValue("aim/offsetYPx", tagOffsetYPx_.load());
         s.setValue("aim/randomEnabled", randomAimEnabled_.load());
@@ -2456,6 +2582,17 @@ private:
         }
     }
 
+    WeaponStore::Aim liveAim() const {
+        return {trackingGain_.load(), autoFire_.load(), autoFireRadiusPx_.load(), autoFireBurstMs_.load()};
+    }
+
+    // Vitesse ou tir automatique modifiés : enregistrés dans l'arme en main, sinon dans les réglages généraux
+    void aimEdited() {
+        if (recoilPanel_ && recoilPanel_->storeAim(liveAim())) return;
+        defaultAim_ = liveAim();
+        saveSettings();
+    }
+
     void setTrackingGain(double gain, bool logIt) {
         const double g = std::clamp(gain, 0.25, 2.00);
         trackingGain_.store(g);
@@ -2469,7 +2606,7 @@ private:
             gainValLbl_->setText(QString("%1x").arg(g, 0, 'f', 2));
         }
         if (logIt) {
-            saveSettings();
+            aimEdited();
             logMessage(QString("[Aim] Vitesse tracking : %1x").arg(g, 0, 'f', 2));
         }
     }
@@ -2713,7 +2850,21 @@ private:
     }
 
     QString readWeaponName() {
-        return QString::fromStdString(weaponOcr_.read(getExecutableDir() / "tessdata"));
+        std::lock_guard<std::mutex> lk(weaponNameMutex_);
+        return weaponName_;
+    }
+
+    // Lit le nom en continu hors du thread de l'interface (une lecture dure environ 50 ms)
+    void weaponNameLoop() {
+        const auto tessdata = getExecutableDir() / "tessdata";
+        while (continuer_.load()) {
+            const QString name = QString::fromStdString(weaponOcr_.read(tessdata));
+            {
+                std::lock_guard<std::mutex> lk(weaponNameMutex_);
+                weaponName_ = name;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
     }
 
     // Message au changement d'arme, selon les réglages d'affichage (thread UI)
@@ -3355,6 +3506,12 @@ private:
         bool wasLocked = false;
         bool testRotateWasActive = false;
         uint64_t bodyFrameCounter = 0;
+        bool wasFiring = false; // tir automatique en cours
+        MotionPredictor predictor;
+        const QString calibrationPath = QString::fromStdString((getExecutableDir() / "recoil" / "calibration.json").u8string());
+        predictor.load(calibrationPath);
+        bool wasCalibrating = false;
+        std::chrono::steady_clock::time_point fireUntil{};
         std::vector<cv::Rect> cachedPersonnes;
         SmoothDiskOscillator randOsc;
         auto lastRandTime = std::chrono::steady_clock::now();
@@ -3749,6 +3906,8 @@ private:
             int64_t bestAgeMs = 0;
             Cible bestCible{0.0, 0.0, false};
             std::vector<Cible> cibles;
+            // Corps de la cible retenue, pour le tir automatique : profondeurs mesurées sous le tag (px)
+            double aimDepth = 0.0, bodyTop = 0.0, bodyTall = 0.0;
 
             const double offsetXPx = tagOffsetXPx_.load();
             const double offsetYPx = tagOffsetYPx_.load();
@@ -3772,6 +3931,11 @@ private:
                     bestAgeMs = ageMs;
                     bestCible = {tx, ty, true};
                     found = true;
+                    const bool bodyKnown = h.bodyHeight > 0.0 &&
+                        std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.bodySeen).count() <= kBodyHoldMs;
+                    aimDepth = ty - h.anchorY;
+                    bodyTop = h.bodyGap;
+                    bodyTall = bodyKnown ? h.bodyHeight : 0.0;
                 }
             }
             if (found) {
@@ -3855,6 +4019,15 @@ private:
 
                 errDx = predX - cx0;
                 errDy = predY - cy0;
+                // Retire le mouvement déjà commandé mais pas encore visible : évite de dépasser puis de tourner autour
+                const double latency = latencyMs_.load() / 1000.0;
+                const bool compensate = latency > 0.0 && predictor.ready();
+                if (compensate) {
+                    const auto [movedX, movedY] = predictor.pending(nowFf, latency);
+                    // Jamais plus de 80 % de l'écart : la commande ne s'annule ni ne s'inverse sur une estimation
+                    errDx -= std::clamp(0.8 * movedX, -0.8 * std::abs(errDx), 0.8 * std::abs(errDx));
+                    errDy -= std::clamp(0.8 * movedY, -0.8 * std::abs(errDy), 0.8 * std::abs(errDy));
+                }
                 const double rawDist = std::hypot(errDx, errDy);
 
                 // Hystérésis Schmitt : stop net sous 4 px, ne ré-engage qu'au-delà de 6.5 px (élimine les micro-cercles)
@@ -3871,14 +4044,14 @@ private:
                     const bool useChaseBoost = chaseBoostEnabled_.load();
                     double effErrX = errDx;
                     double effErrY = errDy;
-                    if (errDx * dErrX < 0.0) {
+                    if (!compensate && errDx * dErrX < 0.0) {
                         const double brake = std::clamp(dErrX * kBrakeSec, -std::abs(errDx), std::abs(errDx));
                         effErrX += brake;
                     } else if (useChaseBoost && errDx * dErrX > 0.0 && rawDist > 10.0) {
                         const double lead = std::clamp(dErrX * kChaseLeadSec, -kChaseMaxLeadPx, kChaseMaxLeadPx);
                         effErrX += lead;
                     }
-                    if (errDy * dErrY < 0.0) {
+                    if (!compensate && errDy * dErrY < 0.0) {
                         const double brake = std::clamp(dErrY * kBrakeSec, -std::abs(errDy), std::abs(errDy));
                         effErrY += brake;
                     } else if (useChaseBoost && errDy * dErrY > 0.0 && rawDist > 10.0) {
@@ -3967,7 +4140,25 @@ private:
                 const double recul = (recording || calibrating) ? 0.0 : recoilPct_.load();
                 const double reculX = (recording || calibrating) ? 0.0 : recoilXPct_.load();
                 const double rapide = (!calibrating && rapidFire_.load()) ? 1.0 : 0.0;
-                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide});
+                // 7e valeur : tir automatique. Cible vue à l'instant et viseur dans la marge (élargie de moitié une
+                // fois le tir lancé, pour ne pas couper à chaque tremblement)
+                const bool allowed = autoFire_.load() && trackingActif_.load() && !recording && !calibrating;
+                const auto nowFire = std::chrono::steady_clock::now();
+                if (allowed && found && bestAgeMs <= 80) {
+                    const double margin = autoFireRadiusPx_.load() * (wasFiring ? 1.5 : 1.0);
+                    // Viseur sur le point visé, ou déjà sur la tête ou le torse : inutile d'attendre le centrage
+                    const double depth = aimDepth - errDy; // position du viseur sous le tag
+                    const bool onBody = bodyTall > 0.0 && std::abs(errDx) <= 0.14 * bodyTall &&
+                                        depth >= bodyTop && depth <= bodyTop + 0.55 * bodyTall;
+                    if (onBody || std::hypot(errDx, errDy) <= margin) fireUntil = nowFire + std::chrono::milliseconds(autoFireBurstMs_.load());
+                }
+                // La rafale se poursuit pendant sa durée minimale, même si le recul écarte un instant le viseur
+                const bool fire = allowed && nowFire < fireUntil;
+                wasFiring = fire;
+                predictor.record(std::chrono::steady_clock::now(), sentRx, sentRy);
+                if (wasCalibrating && !calibrating) predictor.load(calibrationPath); // nouvelle calibration
+                wasCalibrating = calibrating;
+                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0});
             }
 
             // 4) APRÈS envoi Titan Two : body.vam uniquement si l'overlay visuel est actif (1 frame sur 2)
@@ -4180,6 +4371,9 @@ private:
     QLabel *randOffXValLbl_ = nullptr;
     QLabel *randOffYValLbl_ = nullptr;
     QSlider *gainSlider_ = nullptr;
+    QLabel *aimScopeLbl_ = nullptr;
+    std::function<void(const WeaponStore::Aim &)> showAim_;
+    WeaponStore::Aim defaultAim_{1.0, false, 25, 350};
     QLabel *gainValLbl_ = nullptr;
     QPushButton *testPreviewBtn_ = nullptr;
     QComboBox *captureCombo_ = nullptr;
@@ -4256,6 +4450,13 @@ private:
     std::atomic<double> trackingGain_{1.0}; // Multiplicateur vitesse en direct (Flèche Haut/Bas ou +/-)
     std::atomic<bool> proportionalAim_{false}; // point visé en % de la hauteur du corps détecté
     std::atomic<int> aimBodyPct_{8};           // 0 = haut du corps, 100 = bas
+    std::thread weaponNameThread_;
+    std::mutex weaponNameMutex_;
+    QString weaponName_; // dernier nom lu à l'écran
+    std::atomic<int> latencyMs_{60};           // retard compensé par la visée (0 = désactivé)
+    std::atomic<bool> autoFire_{false};        // tire quand la cible est accrochée (L2 maintenu)
+    std::atomic<int> autoFireRadiusPx_{25};    // écart maximal entre le viseur et le point visé
+    std::atomic<int> autoFireBurstMs_{350};    // une fois lancé, le tir dure au moins ce temps
     std::atomic<bool> chaseBoostEnabled_{true}; // Boost de poursuite + plafond 100 % sur cibles proches rapides
     std::atomic<double> recoilXPct_{0.0}; // compensation horizontale (- = gauche)
     std::atomic<bool> rapidFire_{false};  // tir rapide de l'arme active

@@ -8,6 +8,24 @@ fix32 out_y   = 0.0;
 fix32 recul_x = 0.0; // compensation horizontale (- = gauche)
 fix32 out_x   = 0.0;
 fix32 rapide  = 0.0; // 1 = tir rapide pour l'arme active
+fix32 tir     = 0.0; // 1 = cible accrochee, VectorAim demande de tirer
+fix32 demande = 0.0; // temoin allume par le combo Accroche
+fix32 ma_gachette = 0.0; // 1 = tu appuies toi-meme sur R2
+fix32 avant = 0.0;       // etat de ma_gachette au tour precedent
+fix32 auto_tir = 0.0; // 1 = tir automatique en cours (L2 maintenu)
+
+// Reste active 120 ms apres la derniere demande : le tir s'arrete si VectorAim n'envoie plus
+combo Accroche {
+    demande = 1.0;
+    wait(120);
+    demande = 0.0;
+}
+
+// Relache R2 un instant, pour que ton appui soit vu comme un nouveau tir
+combo Relache {
+    set_val(BUTTON_5, 0.0);
+    wait(40);
+}
 
 // R2 / RT presse puis relache en boucle (environ 11 tirs par seconde)
 combo TirRapide {
@@ -26,28 +44,57 @@ main {
             gcv_read(12, &recul_y);
             gcv_read(16, &recul_x);
             gcv_read(20, &rapide);
+            gcv_read(24, &tir);
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
             recul_y = 0.0;
             recul_x = 0.0;
             rapide = 0.0;
+            tir = 0.0;
+        }
+        // A chaque paquet recu : relance ou coupe la demande de tir
+        if (tir == 1.0) {
+            combo_restart(Accroche);
+        } else {
+            combo_stop(Accroche);
+            demande = 0.0;
         }
     }
 
-    // Tir rapide tant que R2 / RT est maintenu (avec ou sans visee)
-    if (rapide == 1.0 && get_actual(BUTTON_5) > 0.0) {
+    // Ta gachette est prioritaire sur le tir automatique
+    avant = ma_gachette;
+    ma_gachette = 0.0;
+    if (get_actual(BUTTON_5) > 10.0) {
+        ma_gachette = 1.0;
+    }
+    // Tu appuies pendant un tir automatique : on relache d'abord un instant
+    if (ma_gachette == 1.0 && avant == 0.0 && auto_tir == 1.0) {
+        combo_restart(Relache);
+    }
+
+    // Tir automatique : uniquement L2 / LT maintenu, et seulement si tu ne tires pas toi-meme
+    auto_tir = 0.0;
+    if (demande == 1.0 && get_actual(BUTTON_8) > 0.0 && ma_gachette == 0.0) {
+        auto_tir = 1.0;
+    }
+
+    // Tir rapide tant que R2 / RT est maintenu (avec ou sans visee) ou que le tir automatique agit
+    if (rapide == 1.0 && (get_actual(BUTTON_5) > 0.0 || auto_tir == 1.0)) {
         combo_run(TirRapide);
     } else {
         combo_stop(TirRapide);
+        if (auto_tir == 1.0) {
+            set_val(BUTTON_5, 100.0);
+        }
     }
 
     // Actif uniquement lorsque L2 / LT (BUTTON_8) est maintenu
     if (get_actual(BUTTON_8) > 0.0) {
         out_x = aim_x;
         out_y = aim_y;
-        // R2 / RT (BUTTON_5) : compensation du recul
-        if (get_actual(BUTTON_5) > 0.0) {
+        // R2 / RT (BUTTON_5), appuye ou tir automatique : compensation du recul
+        if (get_actual(BUTTON_5) > 0.0 || auto_tir == 1.0) {
             out_y = out_y + recul_y;
             out_x = out_x + recul_x;
         }

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cctype>
 #include <vector>
-#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <tesseract/baseapi.h>
 
@@ -23,13 +22,12 @@ void WeaponOcr::offer(const cv::Mat &frame) {
     if (frame.empty()) return;
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mutex_);
-    if (now - stamp_ < std::chrono::milliseconds(300)) return;
+    if (now - stamp_ < std::chrono::milliseconds(60)) return;
     const cv::Rect roi = cv::Rect(frame.cols * x_ / 1920, frame.rows * y_ / 1080, frame.cols * w_ / 1920,
                                   frame.rows * 32 / 1080) &
                          cv::Rect(0, 0, frame.cols, frame.rows);
     if (roi.width < 8 || roi.height < 8) return;
     frame(roi).copyTo(crop_);
-    frame(cv::Rect(frame.cols * 3 / 4, frame.rows * 5 / 6, frame.cols / 4, frame.rows / 6)).copyTo(wide_);
     stamp_ = now;
 }
 
@@ -42,7 +40,10 @@ cv::Rect findText(const cv::Mat &gray, double scale) {
     cv::Mat hat, bin;
     const int k = std::max(3, static_cast<int>(11 * scale) | 1);
     cv::morphologyEx(gray, hat, cv::MORPH_TOPHAT, cv::getStructuringElement(cv::MORPH_RECT, {k, k}));
-    cv::threshold(hat, bin, 45, 255, cv::THRESH_BINARY);
+    // Seuil adapté au contraste : sur un fond clair (neige, ciel), le texte blanc ressort peu
+    double strongest = 0.0;
+    cv::minMaxLoc(hat, nullptr, &strongest);
+    cv::threshold(hat, bin, std::clamp(strongest * 0.45, 16.0, 45.0), 255, cv::THRESH_BINARY);
 
     cv::Mat labels, stats, centroids;
     const int n = cv::connectedComponentsWithStats(bin, labels, stats, centroids);
@@ -86,12 +87,11 @@ cv::Rect findText(const cv::Mat &gray, double scale) {
 } // namespace
 
 std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
-    cv::Mat crop, wide;
+    cv::Mat crop;
     {
         std::lock_guard<std::mutex> lk(mutex_);
         if (crop_.empty() || std::chrono::steady_clock::now() - stamp_ > std::chrono::seconds(2)) return {};
         crop = crop_.clone();
-        wide = wide_.clone();
     }
     if (!api_) {
         auto api = std::make_unique<tesseract::TessBaseAPI>();
@@ -102,7 +102,6 @@ std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
 
     // Texte clair sur fond variable -> texte noir sur blanc, agrandi
     if (crop.channels() != 1) cv::cvtColor(crop, crop, cv::COLOR_BGR2GRAY);
-    const cv::Mat zone = crop.clone();
     const cv::Rect text = findText(crop, crop.rows / 32.0);
     if (text.empty()) return {};
     crop = crop(text).clone();
@@ -124,12 +123,5 @@ std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
     }
     while (!out.empty() && !std::isalnum(static_cast<unsigned char>(out.back()))) out.pop_back();
     while (!out.empty() && !std::isalnum(static_cast<unsigned char>(out.front())) && out.front() != '.') out.erase(out.begin());
-    // Diagnostic : à chaque nouveau texte, l'image lue est gardée à côté de l'application
-    if (out != lastText_) {
-        lastText_ = out;
-        const auto dir = tessdata.parent_path();
-        cv::imwrite((dir / "ocr_zone.png").string(), zone);
-        cv::imwrite((dir / "ocr_coin.png").string(), wide);
-    }
     return out.size() >= 2 ? out : std::string();
 }

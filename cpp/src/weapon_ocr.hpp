@@ -29,8 +29,6 @@ public:
 private:
     std::mutex mutex_;
     cv::Mat crop_;
-    cv::Mat wide_;          // coin bas droit, pour diagnostiquer une lecture fausse
-    std::string lastText_;
     int x_ = 1620, y_ = 990, w_ = 162;
     std::chrono::steady_clock::time_point stamp_{};
     std::unique_ptr<tesseract::TessBaseAPI> api_;

@@ -44,6 +44,12 @@ public:
     };
 
     // Thread UI
+    // Le compteur de munitions est juste au-dessus du nom de l'arme : il suit la zone de lecture réglée
+    void setNameZone(int x, int y) {
+        counterX_.store(std::max(0, x - 10));
+        counterY_.store(std::max(0, y - 45));
+    }
+
     void start(const std::string &weapon, const std::filesystem::path &dir) {
         std::lock_guard<std::mutex> lk(mutex_);
         weapon_ = sanitize(weapon);
@@ -63,6 +69,7 @@ public:
         std::lock_guard<std::mutex> lk(mutex_);
         if (firing_) finishTake();
         active_.store(false);
+        if (!takes_.empty()) removeOlderRecordings();
         Result r;
         r.takes = static_cast<int>(takes_.size());
         std::vector<double> speeds;
@@ -147,13 +154,17 @@ public:
 private:
     // Chiffres du chargeur en cours (bas droite). Le décor est retiré avant le seuil : seuls les traits clairs restent.
     bool counterChanged(const cv::Mat &frame) {
-        const cv::Rect roi(frame.cols * 1610 / 1920, frame.rows * 945 / 1080, frame.cols * 80 / 1920,
-                           frame.rows * 45 / 1080);
+        const cv::Rect roi = cv::Rect(frame.cols * counterX_.load() / 1920, frame.rows * counterY_.load() / 1080,
+                                      frame.cols * 80 / 1920, frame.rows * 45 / 1080) &
+                             cv::Rect(0, 0, frame.cols, frame.rows);
+        if (roi.width < 8 || roi.height < 8) return false;
         cv::Mat gray = frame(roi), hat, mask, diff;
         if (gray.channels() != 1) cv::cvtColor(gray, gray, cv::COLOR_BGR2GRAY);
         if (gray.size() != cv::Size(80, 45)) cv::resize(gray, gray, cv::Size(80, 45), 0, 0, cv::INTER_AREA);
         cv::morphologyEx(gray, hat, cv::MORPH_TOPHAT, cv::getStructuringElement(cv::MORPH_RECT, {15, 15}));
-        cv::threshold(hat, mask, 45, 255, cv::THRESH_BINARY);
+        double strongest = 0.0;
+        cv::minMaxLoc(hat, nullptr, &strongest);
+        cv::threshold(hat, mask, std::clamp(strongest * 0.45, 16.0, 45.0), 255, cv::THRESH_BINARY);
         bool changed = false;
         if (!counter_.empty()) {
             cv::bitwise_xor(mask, counter_, diff);
@@ -162,6 +173,8 @@ private:
         counter_ = mask;
         return changed;
     }
+
+    std::atomic<int> counterX_{1610}, counterY_{945}; // coin du compteur (repère 1920x1080)
 
     static std::string sanitize(const std::string &name) {
         std::string out;
@@ -229,6 +242,23 @@ private:
                           int(takes_.size()), duration, int(count), climb, drift);
         }
         return msg;
+    }
+
+    // Un seul relevé brut par arme : les précédents sont supprimés pour ne pas encombrer le disque
+    void removeOlderRecordings() const {
+        const std::string name = path_.filename().string();
+        const std::string prefix = weapon_ + "_";
+        std::error_code ec;
+        std::vector<std::filesystem::path> old;
+        for (const auto &e : std::filesystem::directory_iterator(path_.parent_path(), ec)) {
+            const std::string f = e.path().filename().string();
+            // Même longueur et même début : seul l'horodatage diffère
+            if (f != name && f.size() == name.size() && f.compare(0, prefix.size(), prefix) == 0 &&
+                e.path().extension() == ".json") {
+                old.push_back(e.path());
+            }
+        }
+        for (const auto &p : old) std::filesystem::remove(p, ec);
     }
 
     bool save() const {

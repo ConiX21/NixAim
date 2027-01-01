@@ -6,6 +6,8 @@
 #include <QComboBox>
 #include "ui_kit.hpp"
 #include <QDialog>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -45,6 +47,27 @@ public:
 
     void setGuide(Guide guide) { guide_ = std::move(guide); }
 
+    // Réglages de visée par arme : `apply` reçoit ceux de l'arme choisie (nullptr = réglages généraux),
+    // `live` donne ceux actuellement actifs
+    using ApplyAim = std::function<void(const QString &, const WeaponStore::Aim *)>;
+    using LiveAim = std::function<WeaponStore::Aim()>;
+    void setAimHandler(ApplyAim apply, LiveAim live) {
+        applyAim_ = std::move(apply);
+        liveAim_ = std::move(live);
+        select(current());
+    }
+
+    // Réglage modifié par l'utilisateur : gardé dans l'arme en main. false = aucune arme choisie
+    bool storeAim(const WeaponStore::Aim &aim) {
+        const QString name = current();
+        if (name.isEmpty()) return false;
+        WeaponStore::Weapon w = store_.get(name);
+        w.aim = aim;
+        if (!store_.put(name, w)) say("ERREUR : impossible d'écrire armes.json.");
+        showAutoFire(aim.autoFire);
+        return true;
+    }
+
     RecoilPanel(RecoilRecorder &recorder, StickCalibrator &calibrator, std::atomic<double> &recoilPct,
                 std::atomic<double> &recoilXPct, std::atomic<bool> &rapidFire,
                 const std::filesystem::path &dir, const QString &iniPath, Log log, ReadName readName,
@@ -58,6 +81,10 @@ public:
         combo_ = new QComboBox(this);
         combo_->setFocusPolicy(Qt::NoFocus);
         lay->addWidget(combo_);
+
+        typeLbl_ = new QLabel(this);
+        typeLbl_->setObjectName("muted");
+        lay->addWidget(typeLbl_);
 
         spin_ = new QDoubleSpinBox(this);
         spin_->setRange(0.0, 60.0);
@@ -83,6 +110,18 @@ public:
         rapidBox_->setFocusPolicy(Qt::ClickFocus);
         rapidBox_->setToolTip("R2 maintenu : le Titan Two enchaîne les pressions. Réglage propre à cette arme.");
         lay->addWidget(rapidBox_);
+
+        autoBox_ = new ToggleSwitch("Tir automatique", this);
+        autoBox_->setToolTip("L2 maintenu : tire quand la cible est accrochée. Réglage propre à cette arme ; "
+                             "marge et rafale dans l'onglet Visée.");
+        lay->addWidget(autoBox_);
+        connect(autoBox_, &QCheckBox::toggled, this, [this](bool on) {
+            if (current().isEmpty() || !liveAim_) return;
+            WeaponStore::Aim aim = liveAim_();
+            aim.autoFire = on;
+            storeAim(aim);
+            if (applyAim_) applyAim_(current(), &aim); // l'onglet Visée suit
+        });
 
         auto *row = new QHBoxLayout();
         newBtn_ = button("Nouvelle arme...", row);
@@ -150,7 +189,7 @@ public:
 
         auto *watch = new QTimer(this);
         connect(watch, &QTimer::timeout, this, [this]() { detectWeapon(); });
-        watch->start(500);
+        watch->start(50);
 
         std::error_code ec;
         std::filesystem::create_directories(dir_, ec);
@@ -216,8 +255,16 @@ private:
             spin_->setValue(w.recoil);
             spinX_->setValue(w.recoilX);
         }
-        spin_->setEnabled(!name.isEmpty());
-        spinX_->setEnabled(!name.isEmpty());
+        const bool hasRecoil = !name.isEmpty() && w.type.isEmpty();
+        spin_->setEnabled(hasRecoil);
+        spinX_->setEnabled(hasRecoil);
+        typeLbl_->setText(name.isEmpty()           ? QString("Aucune arme : réglages de visée généraux")
+                          : w.type == "sniper"     ? QString("Sniper · sans recul")
+                          : w.type == "pistolet"   ? QString("Pistolet · sans recul")
+                                                   : QString("Arme automatique"));
+        if (applyAim_) applyAim_(name, w.aim.gain > 0.0 ? &w.aim : nullptr);
+        autoBox_->setEnabled(!name.isEmpty());
+        showAutoFire(liveAim_ && liveAim_().autoFire);
         recoilPct_.store(spin_->value());
         recoilXPct_.store(spinX_->value());
         rapidBox_->setEnabled(!name.isEmpty());
@@ -225,7 +272,17 @@ private:
         QSettings(iniPath_, QSettings::IniFormat).setValue("recul_arme_active", name);
     }
 
-    void save(const QString &name, const WeaponStore::Weapon &w) {
+    void showAutoFire(bool on) {
+        const QSignalBlocker block(autoBox_);
+        autoBox_->setChecked(on);
+        autoBox_->update();
+    }
+
+    void save(const QString &name, WeaponStore::Weapon w) {
+        if (name == pendingName_) { // choix faits à l'enregistrement
+            w.type = pendingType_;
+            w.aim = pendingAim_;
+        }
         if (!store_.put(name, w)) {
             say("ERREUR : impossible d'écrire armes.json.");
             return;
@@ -263,23 +320,61 @@ private:
         return out;
     }
 
-    // Suit l'arme en main. Deux lectures identiques de suite sont exigées ; une lecture vide ne change rien.
+    // Nombre de lettres à changer pour passer d'un nom à l'autre
+    static int distance(const QString &a, const QString &b) {
+        std::vector<int> row(b.size() + 1);
+        for (int j = 0; j <= b.size(); ++j) row[j] = j;
+        for (int i = 1; i <= a.size(); ++i) {
+            int diag = row[0];
+            row[0] = i;
+            for (int j = 1; j <= b.size(); ++j) {
+                const int up = row[j];
+                row[j] = std::min({up + 1, row[j - 1] + 1, diag + (a[i - 1] == b[j - 1] ? 0 : 1)});
+                diag = up;
+            }
+        }
+        return row[b.size()];
+    }
+
+    // Arme enregistrée correspondant à la lecture, en tolérant une ou deux lettres fausses ; vide sinon
+    QString matchKnown(const QString &key) const {
+        QString best;
+        int bestDistance = 99;
+        bool tie = false;
+        for (const QString &name : store_.names()) {
+            const QString other = compact(name);
+            const int d = distance(key, other);
+            if (d > (other.size() >= 8 ? 2 : other.size() >= 4 ? 1 : 0)) continue;
+            if (d < bestDistance) {
+                best = name;
+                bestDistance = d;
+                tie = false;
+            } else if (d == bestDistance) {
+                tie = true;
+            }
+        }
+        return tie ? QString() : best;
+    }
+
+    // Suit l'arme en main. Une lecture vide, brouillée ou partielle ne change rien (fond clair, animation).
     void detectWeapon() {
         if (busy() || QApplication::activeModalWidget() || !readName_) return;
         const QString seen = readName_();
-        const QString key = compact(seen);
+        QString key = compact(seen);
         if (key.isEmpty()) return;
+        const QString match = matchKnown(key);
+        if (!match.isEmpty()) key = compact(match);
+        const auto now = std::chrono::steady_clock::now();
         if (key != candidate_) {
             candidate_ = key;
-            return;
+            candidateSince_ = now;
         }
         if (key == lastSeen_) return; // un choix manuel reste en place tant que l'arme ne change pas
+        // Un nom inconnu, ou un morceau du nom actuel, doit rester lu pendant 0,6 s avant de remplacer l'arme
+        const bool doubtful = match.isEmpty() || (!lastSeen_.isEmpty() && lastSeen_.contains(key));
+        if (doubtful && now - candidateSince_ < std::chrono::milliseconds(600)) return;
         lastSeen_ = key;
 
-        QString match;
-        for (const QString &known : store_.names()) {
-            if (compact(known) == key) match = known;
-        }
         reload(match);
         message_ = match.isEmpty() ? seen + " : arme non enregistrée, pas de compensation."
                                    : match + " détectée : compensation appliquée.";
@@ -288,44 +383,96 @@ private:
         refreshState();
     }
 
+    // Type d'arme et réglages propres, puis accord avant d'enregistrer
     bool confirmRecording(const QString &name, QWidget *parent) {
-        QMessageBox box(parent);
-        box.setIcon(QMessageBox::Question);
+        const bool known = store_.contains(name);
+        const WeaponStore::Weapon old = known ? store_.get(name) : WeaponStore::Weapon{};
+        WeaponStore::Aim aim = liveAim_ ? liveAim_() : WeaponStore::Aim{};
+        if (aim.gain <= 0.0) aim.gain = 1.0;
+        if (old.aim.gain > 0.0) aim = old.aim;
+
+        QDialog box(parent);
         box.setWindowTitle("Enregistrer une arme");
-        box.setText((store_.contains(name) ? "Réenregistrer « " : "Enregistrer « ") + name + " » ?");
+        auto *lay = new QVBoxLayout(&box);
+        lay->setSpacing(10);
+        auto *title = new QLabel((known ? "Réenregistrer « " : "Enregistrer « ") + name + " » ?", &box);
+        lay->addWidget(title);
+
+        auto *type = new QComboBox(&box);
+        type->addItem("Arme automatique (recul à mesurer)", QString());
+        type->addItem("Pistolet (sans recul)", QString("pistolet"));
+        type->addItem("Sniper (sans recul)", QString("sniper"));
+        type->setCurrentIndex(std::max(0, type->findData(old.type)));
+        lay->addWidget(type);
+
+        auto *speed = new QDoubleSpinBox(&box);
+        speed->setRange(0.25, 2.0);
+        speed->setSingleStep(0.05);
+        speed->setDecimals(2);
+        speed->setPrefix("Vitesse du tracking : ");
+        speed->setSuffix(" x");
+        speed->setValue(aim.gain);
+        lay->addWidget(speed);
+        auto *rapid = new QCheckBox("Tir rapide (coup par coup : R2 répété)", &box);
+        rapid->setChecked(old.rapid);
+        lay->addWidget(rapid);
+        auto *autoFire = new QCheckBox("Tir automatique quand la cible est accrochée", &box);
+        autoFire->setChecked(aim.autoFire);
+        lay->addWidget(autoFire);
+
+        auto *info = new QLabel(&box);
+        info->setWordWrap(true);
+        info->setMinimumWidth(420);
+        info->setObjectName("muted");
+        lay->addWidget(info);
         const QString reminder = readCalibration().empty()
                                      ? QString("⚠ Pensez à calibrer le stick droit (section STICK DROIT). L'arme peut être "
                                                "enregistrée avant : sa compensation sera calculée après la calibration.\n\n")
                                      : QString();
-        box.setInformativeText(
-            reminder +
-            QString("Ce qui va se passer :\n"
-                    "• %1 secondes pour reprendre la manette ;\n"
-                    "• vous videz %2 chargeurs, les consignes s'affichent au centre de l'écran ;\n"
-                    "• l'enregistrement s'arrête tout seul et la compensation est calculée.\n\n"
-                    "À faire : face au mur, maintenez L2, tirez tout le chargeur sans toucher au stick de visée.\n\n"
-                    "Pistolet : cochez « Tir rapide », l'arme est enregistrée tout de suite, sans tirer.")
-                .arg(kPrepareSec)
-                .arg(kMags));
-        auto *yes = box.addButton("Enregistrer", QMessageBox::AcceptRole);
-        box.addButton("Annuler", QMessageBox::RejectRole);
-        box.setDefaultButton(yes);
-        auto *rapid = new QCheckBox("Tir rapide (pistolet, coup par coup)");
-        rapid->setChecked(store_.contains(name) && store_.get(name).rapid);
-        box.setCheckBox(rapid);
-        box.exec();
+        const auto describe = [info, type, reminder]() {
+            info->setText(type->currentData().toString().isEmpty()
+                              ? reminder + QString("Ce qui va se passer :\n"
+                                                   "• %1 secondes pour reprendre la manette ;\n"
+                                                   "• vous videz %2 chargeurs, les consignes s'affichent au centre de l'écran ;\n"
+                                                   "• l'enregistrement s'arrête tout seul et la compensation est calculée.\n\n"
+                                                   "À faire : face au mur, maintenez L2, tirez tout le chargeur sans toucher "
+                                                   "au stick de visée.")
+                                               .arg(kPrepareSec)
+                                               .arg(kMags)
+                              : QString("Aucun recul à mesurer : l'arme est enregistrée tout de suite, sans tirer."));
+        };
+        describe();
+        connect(type, qOverload<int>(&QComboBox::currentIndexChanged), &box, [type, rapid, describe]() {
+            rapid->setChecked(type->currentData().toString() == "pistolet");
+            describe();
+        });
+
+        auto *buttons = new QDialogButtonBox(&box);
+        buttons->addButton("Enregistrer", QDialogButtonBox::AcceptRole)->setDefault(true);
+        buttons->addButton("Annuler", QDialogButtonBox::RejectRole);
+        connect(buttons, &QDialogButtonBox::accepted, &box, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &box, &QDialog::reject);
+        lay->addWidget(buttons);
+
+        if (box.exec() != QDialog::Accepted) return false;
         recordRapid_ = rapid->isChecked();
-        return box.clickedButton() == yes;
+        pendingName_ = name;
+        pendingType_ = type->currentData().toString();
+        pendingAim_ = aim;
+        pendingAim_.gain = speed->value();
+        pendingAim_.autoFire = autoFire->isChecked();
+        return true;
     }
 
     void startRecording(const QString &name, QWidget *parent) {
         if (busy() || name.isEmpty()) return;
         if (!confirmRecording(name, parent)) return;
-        if (recordRapid_) { // pistolet : pas de recul à mesurer, on enregistre directement
-            save(name, {0.0, 0.0, 0, QString(), 0.0, 0.0, true});
+        if (!pendingType_.isEmpty()) { // pistolet, sniper : pas de recul à mesurer, on enregistre directement
+            save(name, {0.0, 0.0, 0, QString(), 0.0, 0.0, recordRapid_});
             reload(name);
+            pendingName_.clear();
             lastSeen_ = candidate_ = compact(name);
-            say(name + " enregistrée : tir rapide, sans compensation.");
+            say(name + " enregistrée : sans compensation de recul.");
             guide(message_, 4000);
             refreshState();
             return;
@@ -398,6 +545,7 @@ private:
             }
         }
         if (r.speed <= 0.0) reload(current());
+        pendingName_.clear();
         guide(message_, 5000);
         refreshState();
     }
@@ -613,6 +761,13 @@ private:
     std::atomic<double> &recoilXPct_;
     std::atomic<bool> &rapidFire_;
     bool recordRapid_ = false;
+    QString pendingName_, pendingType_;
+    WeaponStore::Aim pendingAim_;
+    std::chrono::steady_clock::time_point candidateSince_{};
+    ApplyAim applyAim_;
+    LiveAim liveAim_;
+    QLabel *typeLbl_ = nullptr;
+    QCheckBox *autoBox_ = nullptr;
     QCheckBox *rapidBox_ = nullptr;
     std::filesystem::path dir_;
     QString iniPath_;
