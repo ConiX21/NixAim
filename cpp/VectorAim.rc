@@ -1,0 +1,2 @@
+// Icone de l executable ; Qt reprend aussi IDI_ICON1 pour la fenetre et la barre des taches
+IDI_ICON1 ICON "VectorAim.ico"

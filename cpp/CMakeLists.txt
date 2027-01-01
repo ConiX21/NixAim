@@ -46,6 +46,8 @@ target_link_libraries(VectorAim PRIVATE
 )
 
 if(WIN32)
+    enable_language(RC)
+    target_sources(VectorAim PRIVATE VectorAim.rc) # icone de l application
     target_link_libraries(VectorAim PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler winmm hid setupapi bcrypt)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_link_options(VectorAim PRIVATE $<$<CONFIG:Release>:-s>)
