@@ -1,9 +1,9 @@
-# NixAim
+# VectorAim (NixAim)
 
 Projet de vision par ordinateur temps réel (détection corps + nametags alliés/ennemis) et contrôle HID Titan Two.
 
 ## Structure du projet
-- `cpp/` : Pipeline temps réel C++17 / Qt6 / Direct3D 11 / ONNX Runtime (TensorRT FP16) + HID Titan Two (voir [cpp/README.md](cpp/README.md)).
+- `cpp/` : Application **VectorAim** (`build/VectorAim.exe` autonome) — pipeline temps réel C++17 / Qt6 / Direct3D 11 / ONNX Runtime (TensorRT FP16) + HID Titan Two natif Win32 (voir [cpp/README.md](cpp/README.md)).
 - `test_model_on_elgato.py` : Prototype Python de tracking double modèle (COCO + nametag) sur flux Elgato avec envoi HID Titan Two.
 - `diag.py` : Script de diagnostic caméra / YOLO / Titan Two.
 - `extractor.py` : Extraction de frames depuis les captures vidéo pour l'entraînement.

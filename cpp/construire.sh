@@ -13,4 +13,4 @@ cmake -S . -B build -G Ninja \
   -DTAG_MODEL="${TAG_MODEL}"
 
 cmake --build build -j
-echo "Prêt : build/elgato.exe"
+echo "Prêt : build/VectorAim.exe"

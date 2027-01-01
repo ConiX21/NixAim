@@ -1,4 +1,4 @@
-# NixAim
+# VectorAim
 
 Pipeline C++17 / Qt6 / Direct3D 11 temps réel pour la vision par ordinateur (corps + nametags alliés/ennemis) et l'envoi HID Titan Two.
 
@@ -16,19 +16,25 @@ Pipeline C++17 / Qt6 / Direct3D 11 temps réel pour la vision par ordinateur (co
 - Modèles ONNX : `yolo26n.onnx` (corps) et `best.onnx` (nametags)
 
 ## Compilation & lancement
-```bash
-# Depuis MSYS2 UCRT64 :
-bash construire.sh
+```powershell
+# Compilation + déploiement autonome :
+powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 ```bat
-:: Depuis PowerShell / CMD :
+:: Lancement direct (autonome) :
+.\build\VectorAim.exe
+:: Ou via le lanceur :
 .\lancer.bat
 ```
 
 ## Raccourcis clavier
 - `F` : Plein écran
 - `H` : Afficher / masquer le HUD
+- `R` : Afficher / masquer les overlays (carré ROI + boîtes + badges `ENEMY`/`ALLY`)
+- `G` : Activer / désactiver le tracking Titan Two
+- `Haut` / `Bas` (`+` / `-`) : Ajuster la vitesse de tracking
+- `Droite` / `Gauche` : Ajuster l'offset vertical sous le tag (`±5 px`)
 - `V` : Basculer `VSync` / `DirectFlip/VRR`
-- `R` : Basculer `ROI 640` / `FULL`
-- `B` : Basculer `SEQ` / `ASYNC`
+- `Z` : Basculer `FULL` / `ROI 640`
+- `T` : Test HID rotation droite 2 s
 - `Q` / `Échap` : Quitter (remet le stick Titan Two à `0`)

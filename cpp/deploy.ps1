@@ -1,16 +1,16 @@
 # Déploie automatiquement toutes les DLLs MSYS2 / Qt6 / OpenCV / SDL2 nécessaires dans build/
-# pour que build\elgato.exe soit 100% autonome par simple double-clic (sans lancer.bat).
+# pour que build\VectorAim.exe soit 100% autonome par simple double-clic (sans lancer.bat).
 $ErrorActionPreference = "Stop"
 
 $cppDir   = $PSScriptRoot
 $buildDir = Join-Path $cppDir "build"
-$exePath  = Join-Path $buildDir "elgato.exe"
+$exePath  = Join-Path $buildDir "VectorAim.exe"
 $msysBin  = "C:\msys64\ucrt64\bin"
 $qtPlug   = "C:\msys64\ucrt64\share\qt6\plugins"
 $objdump  = Join-Path $msysBin "objdump.exe"
 
 if (-not (Test-Path $exePath)) {
-    throw "elgato.exe introuvable dans $buildDir. Compilez d'abord avec build.ps1."
+    throw "VectorAim.exe introuvable dans $buildDir. Compilez d'abord avec build.ps1."
 }
 
 # 1) Copie des plugins Qt6 essentiels (platforms\qwindows.dll + styles)

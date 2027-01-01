@@ -215,7 +215,7 @@ class Fenetre : public QWidget {
 public:
     Fenetre(int camIndex, int titanIndex, int gpuIndex)
         : camIndex_(camIndex), titanIndex_(titanIndex), gpuIndex_(gpuIndex) {
-        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, H=HUD, R=overlay, G=tracking, Haut/Bas=vitesse, Gauche/Droite=offsetY, Q=quitter)");
+        setWindowTitle("VectorAim - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, H=HUD, R=overlay, G=tracking, Haut/Bas=vitesse, Gauche/Droite=offsetY, Q=quitter)");
         resize(1280, 720);
 
 #ifdef _WIN32
@@ -1454,7 +1454,7 @@ int main(int argc, char *argv[]) {
     timeBeginPeriod(1); // Précision timer Windows 1 ms au lieu de 15.6 ms
     _putenv_s("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0");
 
-    // Configuration autonome au démarrage (lancement direct de elgato.exe sans lancer.bat)
+    // Configuration autonome au démarrage (lancement direct de VectorAim.exe sans lancer.bat)
     const std::filesystem::path exeDir = getExecutableDir();
     std::error_code ec;
     if (std::filesystem::exists(exeDir / "platforms", ec)) {
@@ -1500,6 +1500,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
     QApplication app(argc, argv);
+    app.setApplicationName("VectorAim");
 
     int camIndex = 0;
     int titanIndex = kTitanIndex;

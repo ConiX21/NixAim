@@ -455,7 +455,7 @@ private:
 private:
 #ifdef HAVE_ONNXRUNTIME
     static Ort::Env &sharedEnv() {
-        static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "elgato");
+        static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "VectorAim");
         return env;
     }
 
