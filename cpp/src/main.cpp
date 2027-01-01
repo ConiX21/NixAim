@@ -185,6 +185,7 @@ constexpr int kTagHoldMs          = 140; // Persistance visuelle anti-clignoteme
 constexpr int kTrackHoldMs        = 65;  // Persistance courte pour éviter de tirer vers le sol lors du zoom sniper
 constexpr int kAssocMaxDx         = 200;
 constexpr int kAssocMaxDy         = 300;
+constexpr int kBodyHoldMs         = 600; // corps non revu depuis plus longtemps : retour au décalage fixe
 constexpr double kRatioViseeY     = 0.42;
 
 // Calcul stick C++ -> Titan Two (vectoriel polaire + PD asymétrique : freinage anti-cercles + boost poursuite proche)
@@ -1096,13 +1097,73 @@ public:
         const int initOffX = int(std::round(tagOffsetXPx_.load()));
         const int initOffY = int(std::round(tagOffsetYPx_.load()));
 
-        ui::segmented(anchorLay, {"Tête", "Torse", "Perso"},
+        auto *bodyToggle = new ToggleSwitch("Suivre la taille du corps", aimSec);
+        bodyToggle->setChecked(proportionalAim_.load());
+        bodyToggle->setToolTip("Vise le même endroit du corps à toute distance. Sans corps détecté, le réglage en pixels sert.");
+        anchorLay->addWidget(bodyToggle);
+
+        auto *bodyBox = new QWidget(aimSec);
+        auto *bodyLay = new QVBoxLayout(bodyBox);
+        bodyLay->setContentsMargins(0, 0, 0, 0);
+        bodyLay->setSpacing(8);
+        const auto setBodyPct = [this](int pct) {
+            aimBodyPct_.store(std::clamp(pct, 0, 100));
+            saveSettings();
+            logMessage(QString("[Aim] Point visé : %1 % de la hauteur du corps").arg(aimBodyPct_.load()));
+        };
+        ui::segmented(bodyLay, {"Tête", "Torse", "Pieds"},
+                      [setBodyPct](int i) { setBodyPct(i == 0 ? 8 : (i == 1 ? 32 : 95)); },
+                      [this]() {
+                          const int p = aimBodyPct_.load();
+                          return p == 8 ? 0 : (p == 32 ? 1 : (p == 95 ? 2 : -1));
+                      }, uiSync_);
+        auto *pctRow = new QHBoxLayout();
+        auto *pctLbl = new QLabel("Hauteur dans le corps", bodyBox);
+        pctLbl->setObjectName("muted");
+        auto *pctVal = new QLabel(bodyBox);
+        pctVal->setObjectName("value");
+        pctRow->addWidget(pctLbl);
+        pctRow->addStretch(1);
+        pctRow->addWidget(pctVal);
+        bodyLay->addLayout(pctRow);
+        auto *pctSlider = new QSlider(Qt::Horizontal, bodyBox);
+        pctSlider->setRange(0, 100);
+        pctSlider->setFocusPolicy(Qt::NoFocus);
+        bodyLay->addWidget(pctSlider);
+        QObject::connect(pctSlider, &QSlider::valueChanged, this, [this](int v) { aimBodyPct_.store(v); });
+        QObject::connect(pctSlider, &QSlider::sliderReleased, this, [this]() { saveSettings(); });
+        uiSync_.push_back([this, pctSlider, pctVal]() {
+            const int p = aimBodyPct_.load();
+            if (!pctSlider->isSliderDown() && pctSlider->value() != p) {
+                const QSignalBlocker block(pctSlider);
+                pctSlider->setValue(p);
+            }
+            pctVal->setText(QString("%1 %").arg(p));
+        });
+        anchorLay->addWidget(bodyBox);
+        bodyBox->setVisible(proportionalAim_.load());
+
+        auto *pixelBox = new QWidget(aimSec);
+        auto *pixelLay = new QVBoxLayout(pixelBox);
+        pixelLay->setContentsMargins(0, 0, 0, 0);
+        pixelLay->setSpacing(8);
+        anchorLay->addWidget(pixelBox);
+        pixelBox->setVisible(!proportionalAim_.load());
+        QObject::connect(bodyToggle, &QCheckBox::toggled, this, [this, bodyBox, pixelBox](bool on) {
+            proportionalAim_.store(on);
+            bodyBox->setVisible(on);
+            pixelBox->setVisible(!on);
+            saveSettings();
+            logMessage(QString("[Aim] Suivre la taille du corps : %1").arg(on ? "ON" : "OFF"));
+        });
+
+        ui::segmented(pixelLay, {"Tête", "Torse", "Perso"},
                       [this](int i) { if (i < 2) setTagOffsets(0, i == 0 ? 22 : 55, true); },
                       [this]() {
                           const int x = int(std::round(tagOffsetXPx_.load())), y = int(std::round(tagOffsetYPx_.load()));
                           return x != 0 ? 2 : (y == 22 ? 0 : (y == 55 ? 1 : 2));
                       }, uiSync_);
-        auto *fineLay = ui::fold("Réglage fin", anchorLay);
+        auto *fineLay = ui::fold("Réglage fin", pixelLay);
 
         // Décalage X
         auto *offXHdr = new QHBoxLayout();
@@ -2256,6 +2317,8 @@ private:
         }
         trackingGain_.store(std::clamp(s.value("aim/gain", trackingGain_.load()).toDouble(), 0.25, 2.50));
         chaseBoostEnabled_.store(s.value("aim/chaseBoost", chaseBoostEnabled_.load()).toBool());
+        proportionalAim_.store(s.value("aim/proportional", proportionalAim_.load()).toBool());
+        aimBodyPct_.store(std::clamp(s.value("aim/bodyPct", aimBodyPct_.load()).toInt(), 0, 100));
         tagOffsetXPx_.store(std::clamp(s.value("aim/offsetXPx", tagOffsetXPx_.load()).toDouble(), -100.0, 100.0));
         tagOffsetYPx_.store(std::clamp(s.value("aim/offsetYPx", tagOffsetYPx_.load()).toDouble(), -50.0, 150.0));
         randomAimEnabled_.store(s.value("aim/randomEnabled", randomAimEnabled_.load()).toBool());
@@ -2307,6 +2370,8 @@ private:
         s.setValue("aim/showOverlay", showOverlays_.load());
         s.setValue("aim/gain", trackingGain_.load());
         s.setValue("aim/chaseBoost", chaseBoostEnabled_.load());
+        s.setValue("aim/proportional", proportionalAim_.load());
+        s.setValue("aim/bodyPct", aimBodyPct_.load());
         s.setValue("aim/offsetXPx", tagOffsetXPx_.load());
         s.setValue("aim/offsetYPx", tagOffsetYPx_.load());
         s.setValue("aim/randomEnabled", randomAimEnabled_.load());
@@ -3252,6 +3317,10 @@ private:
             double anchorX = 0.0;
             double anchorY = 0.0;
             std::chrono::steady_clock::time_point lastSeen;
+            // Corps situé sous le tag : écart avec la pointe du losange et hauteur, suivis avec le tag
+            double bodyGap = 0.0;
+            double bodyHeight = 0.0;
+            std::chrono::steady_clock::time_point bodySeen{};
         };
         struct DetectedTag {
             cv::Rect rect;
@@ -3688,7 +3757,11 @@ private:
                 if (ageMs > kTrackHoldMs) continue;
 
                 const double tx = h.anchorX + offsetXPx;
-                const double ty = h.anchorY + offsetYPx;
+                // Visée proportionnelle : même endroit du corps à toute distance ; sinon décalage fixe en pixels
+                const bool useBody = proportionalAim_.load() && h.bodyHeight > 0.0 &&
+                                     std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.bodySeen).count() <= kBodyHoldMs;
+                const double ty = useBody ? h.anchorY + h.bodyGap + h.bodyHeight * aimBodyPct_.load() / 100.0
+                                          : h.anchorY + offsetYPx;
                 if (!isInsideRoi(h.anchorX, h.anchorY)) continue;
 
                 const double dx = tx - cx0;
@@ -3904,10 +3977,12 @@ private:
             std::vector<cv::Rect> corpsEnnemis;
             std::vector<cv::Rect> corpsAllies;
 
-            if (showOverlays_.load()) {
-                bool needGeneric = false;
-                bool needEnemies = false;
-                bool needAllies = false;
+            const bool overlaysOn = showOverlays_.load();
+            const bool aimNeedsBody = proportionalAim_.load() && trackingActif_.load() && !heldEnemyTags.empty();
+            bool needGeneric = false;
+            bool needEnemies = false;
+            bool needAllies = false;
+            if (overlaysOn) {
                 {
                     std::lock_guard<std::mutex> lk(aimOverlayMutex_);
                     needGeneric = aimOverlayCfg_.showGenericBody;
@@ -3923,38 +3998,67 @@ private:
                     displayAllyTags.reserve(heldAllyTags.size());
                     for (const auto &h : heldAllyTags) displayAllyTags.push_back(h.rect);
                 }
+            }
 
-                const bool needBodyModel = needGeneric || !displayEnemyTags.empty() || !displayAllyTags.empty();
-                if (needBodyModel) {
-                    if ((bodyFrameCounter++ % 2) == 0) {
-                        std::vector<cv::Rect> freshPersonnes;
+            const bool needBodyModel = needGeneric || !displayEnemyTags.empty() || !displayAllyTags.empty() || aimNeedsBody;
+            if (needBodyModel) {
+                if ((bodyFrameCounter++ % 2) == 0) {
+                    std::vector<cv::Rect> freshPersonnes;
+                    std::vector<cv::Rect> allBodies; // y compris ceux dont le centre sort de la zone (ennemi proche)
 #ifdef HAVE_ONNXRUNTIME
-                        const auto objsB = yoloBody->detecteBlob(blobPtr, blobElems,
-                                                                 frameInfer.cols, frameInfer.rows, echelle, padX, padY);
+                    const auto objsB = yoloBody->detecteBlob(blobPtr, blobElems,
+                                                             frameInfer.cols, frameInfer.rows, echelle, padX, padY);
 #else
-                        const auto objsB = yoloBody->detecte(frameInfer);
+                    const auto objsB = yoloBody->detecte(frameInfer);
 #endif
-                        freshPersonnes.reserve(objsB.size());
-                        for (const auto &o : objsB) {
-                            if (o.type == KindObjet::Personne) {
-                                cv::Rect r(
-                                    int(std::round(o.rectangle.x * mapScaleX)) + roiRect.x,
-                                    int(std::round(o.rectangle.y * mapScaleY)) + roiRect.y,
-                                    int(std::round(o.rectangle.width * mapScaleX)),
-                                    int(std::round(o.rectangle.height * mapScaleY))
-                                );
-                                if (isInsideRoi(r.x + r.width * 0.5, r.y + r.height * 0.5)) {
-                                    freshPersonnes.push_back(r);
-                                }
+                    freshPersonnes.reserve(objsB.size());
+                    for (const auto &o : objsB) {
+                        if (o.type == KindObjet::Personne) {
+                            cv::Rect r(
+                                int(std::round(o.rectangle.x * mapScaleX)) + roiRect.x,
+                                int(std::round(o.rectangle.y * mapScaleY)) + roiRect.y,
+                                int(std::round(o.rectangle.width * mapScaleX)),
+                                int(std::round(o.rectangle.height * mapScaleY))
+                            );
+                            allBodies.push_back(r);
+                            if (isInsideRoi(r.x + r.width * 0.5, r.y + r.height * 0.5)) {
+                                freshPersonnes.push_back(r);
                             }
                         }
-                        cachedPersonnes = std::move(freshPersonnes);
                     }
-                    personnes = cachedPersonnes;
-                } else {
-                    cachedPersonnes.clear();
-                }
+                    cachedPersonnes = std::move(freshPersonnes);
 
+                    // Rattache à chaque tag ennemi le corps le plus proche en dessous de lui
+                    for (auto &h : heldEnemyTags) {
+                        const cv::Rect *best = nullptr;
+                        double bestD = kAssocMaxDy;
+                        for (const auto &p : allBodies) {
+                            const double dx = std::abs(p.x + p.width * 0.5 - h.anchorX);
+                            const double d = dx + std::abs(p.y - h.anchorY);
+                            if (p.y >= h.anchorY - 20.0 && dx < kAssocMaxDx && d < bestD) {
+                                bestD = d;
+                                best = &p;
+                            }
+                        }
+                        if (!best) continue;
+                        double height = best->height;
+                        // Corps coupé par le bas de la zone analysée : hauteur estimée d'après la largeur
+                        if (best->y + best->height >= roiRect.y + roiRect.height - 4) {
+                            height = std::max(height, best->width * 2.5);
+                        }
+                        const bool recent = tEnd - h.bodySeen < std::chrono::milliseconds(kBodyHoldMs);
+                        const double keep = recent ? 0.5 : 0.0; // lissage : évite que le point visé tremble
+                        h.bodyGap = keep * h.bodyGap + (1.0 - keep) * (best->y - h.anchorY);
+                        h.bodyHeight = keep * h.bodyHeight + (1.0 - keep) * height;
+                        h.bodySeen = tEnd;
+                    }
+                }
+                if (overlaysOn) personnes = cachedPersonnes;
+            } else {
+                cachedPersonnes.clear();
+            }
+
+            if (overlaysOn) {
                 // Association visuelle corps <-> tags (rouge = ennemi, bleu = allié)
                 corpsEnnemis.reserve(displayEnemyTags.size());
                 corpsAllies.reserve(displayAllyTags.size());
@@ -3988,8 +4092,6 @@ private:
                         corpsAllies.push_back(*bestBody);
                     }
                 }
-            } else {
-                cachedPersonnes.clear();
             }
 
             ++yoloCount;
@@ -4152,6 +4254,8 @@ private:
     std::atomic<bool> roiActif_{false}; // FULL par défaut : échelle 1:1 avec l'entraînement de best.onnx (Z pour ROI 640)
     std::atomic<bool> trackingActif_{true}; // Tracking tag ENEMY -> Titan Two (touche G pour ON/OFF)
     std::atomic<double> trackingGain_{1.0}; // Multiplicateur vitesse en direct (Flèche Haut/Bas ou +/-)
+    std::atomic<bool> proportionalAim_{false}; // point visé en % de la hauteur du corps détecté
+    std::atomic<int> aimBodyPct_{8};           // 0 = haut du corps, 100 = bas
     std::atomic<bool> chaseBoostEnabled_{true}; // Boost de poursuite + plafond 100 % sur cibles proches rapides
     std::atomic<double> recoilXPct_{0.0}; // compensation horizontale (- = gauche)
     std::atomic<bool> rapidFire_{false};  // tir rapide de l'arme active
