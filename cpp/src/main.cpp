@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -69,21 +70,58 @@ constexpr int kTitanIndex      = 0;
 constexpr float kConfBody      = 0.30f;
 constexpr float kConfNametag   = 0.25f;
 constexpr int kTagHoldMs       = 160; // Persistance visuelle anti-clignotement des tags/boîtes (ms)
+constexpr int kTrackHoldMs     = 80;  // Persistance courte pour le tracking (évite de tirer dans le vide)
 constexpr int kAssocMaxDx      = 200;
 constexpr int kAssocMaxDy      = 300;
 constexpr double kRatioViseeY  = 0.42;
-constexpr double kMaxStick     = 60.0;
-constexpr double kSmoothStick  = 0.55;
-constexpr double kDeltaT       = 0.050;
-constexpr double kVelLissage   = 0.60;
-constexpr double kVelMaxPxS    = 1000.0;
-constexpr double kVelDeadzone  = 60.0;
+
+// Calcul stick C++ -> Titan Two sur le tag ENEMY le plus proche du curseur (dans la zone verte centrale)
+constexpr double kTrackRadiusPx  = 320.0; // Demi-largeur de la zone de tracking (carré 640x640)
+constexpr double kGainScalePx    = 180.0; // Distance en pixels pour atteindre kMaxStick (plus petit = plus nerveux)
+constexpr double kAimDeadzonePx  = 6.0;   // Zone morte en pixels autour du curseur (évite les oscillations)
+constexpr double kMinStick       = 18.0;  // Valeur stick minimale hors zone morte (franchit la deadzone manette)
+constexpr double kMaxStick       = 85.0;  // Vitesse max envoyée au stick droit (-100..100)
+constexpr double kStickGamma     = 0.65;  // Courbe de réponse (<1 = plus réactif près du centre)
+constexpr double kSmoothStick    = 0.20;  // Lissage léger (réactif sans retard)
+constexpr double kTagAimOffsetPx = 40.0;  // Décalage en pixels sous le bas du tag ENEMY (vise la tête)
+constexpr double kDeltaT         = 0.040;
+constexpr double kVelLissage     = 0.60;
+constexpr double kVelMaxPxS      = 1000.0;
+constexpr double kVelDeadzone    = 60.0;
 
 // Test HID manuel (touche T) : rotation à droite pendant 2 s (compatible script GPC input_test)
 constexpr double kTestRotateStick      = 50.0;
 constexpr int    kTestRotateDurationMs = 2000;
 
 #ifdef _WIN32
+inline std::filesystem::path getExecutableDir() {
+#ifdef _WIN32
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return std::filesystem::path(buf).parent_path();
+    }
+#endif
+    return std::filesystem::current_path();
+}
+
+inline std::string resolveModelPath(const char *localFile, const char *relFromRoot, const char *compiledFallback) {
+    const std::filesystem::path exeDir = getExecutableDir();
+    const std::array<std::filesystem::path, 4> candidates = {
+        exeDir / localFile,
+        exeDir / "models" / localFile,
+        exeDir / ".." / ".." / relFromRoot,
+        std::filesystem::u8path(compiledFallback)
+    };
+    std::error_code ec;
+    for (const auto &p : candidates) {
+        if (std::filesystem::exists(p, ec)) {
+            return p.u8string();
+        }
+    }
+    return compiledFallback;
+}
+
 inline void addRectLines(std::vector<D3DLineVertex> &out,
                          const cv::Rect &rc,
                          int imgW,
@@ -177,7 +215,7 @@ class Fenetre : public QWidget {
 public:
     Fenetre(int camIndex, int titanIndex, int gpuIndex)
         : camIndex_(camIndex), titanIndex_(titanIndex), gpuIndex_(gpuIndex) {
-        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, V=VRR/VSync, H=HUD, R=overlay, Z=ROI/Full, B=Async/Seq, T=test T2, Q=quitter)");
+        setWindowTitle("elgato - C++ D3D11 DirectFlip 1080p120 (F=plein ecran, H=HUD, R=overlay, G=tracking, Haut/Bas=vitesse, Gauche/Droite=offsetY, Q=quitter)");
         resize(1280, 720);
 
 #ifdef _WIN32
@@ -277,6 +315,28 @@ protected:
             break;
         case Qt::Key_Z:
             roiActif_ = !roiActif_;
+            break;
+        case Qt::Key_G:
+            trackingActif_ = !trackingActif_;
+            std::cerr << "[Tracking] " << (trackingActif_.load() ? "ON" : "OFF") << "\n";
+            break;
+        case Qt::Key_Up:
+        case Qt::Key_Plus:
+            trackingGain_.store(std::min(2.50, trackingGain_.load() + 0.15));
+            std::cerr << "[Tracking] Gain=" << trackingGain_.load() << "x\n";
+            break;
+        case Qt::Key_Down:
+        case Qt::Key_Minus:
+            trackingGain_.store(std::max(0.25, trackingGain_.load() - 0.15));
+            std::cerr << "[Tracking] Gain=" << trackingGain_.load() << "x\n";
+            break;
+        case Qt::Key_Right:
+            tagOffsetYPx_.store(std::min(150.0, tagOffsetYPx_.load() + 5.0));
+            std::cerr << "[Tracking] OffsetY=+" << tagOffsetYPx_.load() << "px sous le tag\n";
+            break;
+        case Qt::Key_Left:
+            tagOffsetYPx_.store(std::max(-50.0, tagOffsetYPx_.load() - 5.0));
+            std::cerr << "[Tracking] OffsetY=" << tagOffsetYPx_.load() << "px sous le tag\n";
             break;
         case Qt::Key_B:
             bodyAsync_ = !bodyAsync_;
@@ -447,6 +507,15 @@ private:
                 std::lock_guard<std::mutex> verrou(mutex_);
                 if (roiRectRecu_.width > 0 && roiRectRecu_.height > 0) {
                     addRectLines(lineVerts, roiRectRecu_, vidW, vidH, 0.0f, 0.85f, 0.0f, 0.7f);
+                }
+                // Petit réticule central (position du curseur)
+                {
+                    const float chX = 2.0f * 10.0f / float(vidW);
+                    const float chY = 2.0f * 10.0f / float(vidH);
+                    lineVerts.push_back({-chX, 0.0f, 1.0f, 1.0f, 1.0f, 0.75f});
+                    lineVerts.push_back({ chX, 0.0f, 1.0f, 1.0f, 1.0f, 0.75f});
+                    lineVerts.push_back({0.0f, -chY, 1.0f, 1.0f, 1.0f, 0.75f});
+                    lineVerts.push_back({0.0f,  chY, 1.0f, 1.0f, 1.0f, 0.75f});
                 }
                 for (const auto &r : personnesRecues_) {
                     addRectLines(lineVerts, r, vidW, vidH, 0.45f, 0.45f, 0.45f, 0.75f);
@@ -661,13 +730,16 @@ private:
         std::unique_ptr<Yolo> yoloBody;
         std::unique_ptr<Yolo> yoloTag;
         try {
-            yoloBody = std::make_unique<Yolo>(MODEL_BODY, kModelSize);
+            const std::string bodyModelPath = resolveModelPath("yolo26n.onnx", "yolo26n.onnx", MODEL_BODY);
+            const std::string tagModelPath  = resolveModelPath("best.onnx", "runs/detect/train-2/weights/best.onnx", MODEL_TAG);
+
+            yoloBody = std::make_unique<Yolo>(bodyModelPath, kModelSize);
             yoloBody->seuil = kConfBody;
             yoloBody->classePersonne = 0;
             yoloBody->classeTagAllie = -1;
             yoloBody->classeTagEnnemi = -1;
 
-            yoloTag = std::make_unique<Yolo>(MODEL_TAG, kModelSize);
+            yoloTag = std::make_unique<Yolo>(tagModelPath, kModelSize);
             yoloTag->seuil = kConfNametag;
             yoloTag->classePersonne = -1;
             yoloTag->classeTagAllie = 0;
@@ -1095,14 +1167,11 @@ private:
             displayAllyTags.reserve(heldAllyTags.size());
             for (const auto &h : heldAllyTags) displayAllyTags.push_back(h.rect);
 
-            // Association exacte de test_model_on_elgato.py :
-            // seuls les tags ennemis (cls == 1) associés à un corps sont ciblés, visée torse à RATIO_VISEE_Y = 0.42
-            std::vector<Cible> cibles;
+            // Association visuelle corps <-> tags (rouge = ennemi, bleu = allié)
             std::vector<cv::Rect> corpsEnnemis;
             std::vector<cv::Rect> corpsAllies;
-            cibles.reserve(tagsEnnemis.size());
-            corpsEnnemis.reserve(tagsEnnemis.size());
-            corpsAllies.reserve(tagsAlliesRects.size());
+            corpsEnnemis.reserve(displayEnemyTags.size());
+            corpsAllies.reserve(displayAllyTags.size());
 
             auto findAssociatedBody = [&](const cv::Rect &tagRect) -> const cv::Rect * {
                 const double tCx = tagRect.x + tagRect.width * 0.5;
@@ -1125,9 +1194,6 @@ private:
 
             for (const auto &t : displayEnemyTags) {
                 if (const cv::Rect *bestBody = findAssociatedBody(t)) {
-                    const double pcx = bestBody->x + bestBody->width * 0.5;
-                    const double pcy = bestBody->y + bestBody->height * kRatioViseeY;
-                    cibles.push_back({pcx, pcy, true});
                     corpsEnnemis.push_back(*bestBody);
                 }
             }
@@ -1137,32 +1203,56 @@ private:
                 }
             }
 
+            // Sélection directe du tag ENEMY le plus proche du centre du curseur (dans la zone verte)
             const double cx0 = frameW * 0.5;
             const double cy0 = frameH * 0.5;
 
             bool found = false;
             double bestDist2 = 1e18;
             Cible bestCible{0.0, 0.0, false};
+            std::vector<Cible> cibles;
 
-            for (const auto &c : cibles) {
-                const double dx = c.x - cx0;
-                const double dy = c.y - cy0;
+            const double offsetYPx = tagOffsetYPx_.load();
+            for (const auto &h : heldEnemyTags) {
+                const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.lastSeen).count();
+                if (ageMs > kTrackHoldMs) continue;
+
+                const double tx = h.rect.x + h.rect.width * 0.5;
+                const double ty = h.rect.y + h.rect.height + offsetYPx;
+                const double dx = tx - cx0;
+                const double dy = ty - cy0;
+                if (std::abs(dx) > kTrackRadiusPx || std::abs(dy) > kTrackRadiusPx) continue;
+
                 const double d2 = dx * dx + dy * dy;
                 if (d2 < bestDist2) {
                     bestDist2 = d2;
-                    bestCible = c;
+                    bestCible = {tx, ty, true};
                     found = true;
                 }
             }
+            if (found) {
+                cibles.push_back(bestCible);
+            }
 
-            // Feedforward vitesse + lissage stick (identique à test_model_on_elgato.py)
+            // Calcul côté C++ : erreur pixels -> prédiction vitesse -> commande stick (-100..100) avec deadzone + min stick
             double rx = 0.0;
             double ry = 0.0;
+            double errDx = 0.0;
+            double errDy = 0.0;
             bool hasPred = false;
             double predX = 0.0;
             double predY = 0.0;
 
-            if (found) {
+            const double gainMult = trackingGain_.load();
+            auto axisToStick = [gainMult](double errPx) -> double {
+                const double a = std::abs(errPx);
+                if (a <= kAimDeadzonePx) return 0.0;
+                const double norm = std::clamp((a - kAimDeadzonePx) / std::max(1.0, kGainScalePx - kAimDeadzonePx), 0.0, 1.0);
+                const double mag = (kMinStick + (kMaxStick - kMinStick) * std::pow(norm, kStickGamma)) * gainMult;
+                return titan::clampStick((errPx >= 0.0 ? 1.0 : -1.0) * mag);
+            };
+
+            if (found && trackingActif_.load()) {
                 const auto nowFf = std::chrono::steady_clock::now();
                 if (hasPrevCible) {
                     const double dtFf = std::chrono::duration<double>(nowFf - prevCibleTime).count();
@@ -1186,18 +1276,24 @@ private:
                 predY = bestCible.y + vy * kDeltaT;
                 hasPred = true;
 
-                const double nx = std::clamp((predX - cx0) / (frameW * 0.5), -1.0, 1.0);
-                const double ny = std::clamp((predY - cy0) / (frameH * 0.5), -1.0, 1.0);
-                rx = titan::clampStick(nx * kMaxStick);
-                ry = titan::clampStick(ny * kMaxStick);
+                errDx = predX - cx0;
+                errDy = predY - cy0;
+                rx = axisToStick(errDx);
+                ry = axisToStick(errDy);
             } else {
                 hasPrevCible = false;
                 vx = 0.0;
                 vy = 0.0;
             }
 
-            smoothRx = kSmoothStick * smoothRx + (1.0 - kSmoothStick) * rx;
-            smoothRy = kSmoothStick * smoothRy + (1.0 - kSmoothStick) * ry;
+            if (found && trackingActif_.load()) {
+                smoothRx = kSmoothStick * smoothRx + (1.0 - kSmoothStick) * rx;
+                smoothRy = kSmoothStick * smoothRy + (1.0 - kSmoothStick) * ry;
+            } else {
+                // Arrêt net dès qu'aucun tag ennemi n'est verrouillé (pas de traîne)
+                smoothRx = 0.0;
+                smoothRy = 0.0;
+            }
 
             const auto [testActive, testRemSec] = getTestRotate();
             int written = 0;
@@ -1217,7 +1313,8 @@ private:
                 testRotateWasActive = false;
                 std::cerr << "[Test HID] Fin rotation droite (reset {1.0, 0.0})\n";
             } else {
-                written = t2.send({found ? 1.0 : 0.0, smoothRx, smoothRy});
+                // Toujours cv_flag=1.0 pour garantir la remise à zéro (0.0, 0.0) même avec input_test.gpc
+                written = t2.send({1.0, sentRx, sentRy});
             }
 
             ++yoloCount;
@@ -1237,20 +1334,18 @@ private:
                                            : QString();
 
             const QString msg = QString(
-                "T2:%1(%2) | %3(%4/%5) | YOLO:%6 DISP:%7 CAM:%8 (tot:%9ms) | P:%10 E:%11 A:%12 C:%13 | rx:%14 ry:%15%16")
+                "T2:%1(%2) TRK:%3(%4x Y:+%5px) | YOLO:%6 DISP:%7 | E:%8 A:%9 | d:%10,%11 | rx:%12 ry:%13%14")
                 .arg(t2.isOpen() ? "OK" : "OFF")
                 .arg(written)
-                .arg(QString::fromStdString(yoloBody->providerName()))
-                .arg(asyncMode ? "ASYNC" : "SEQ")
-                .arg(roiActif_.load() ? "ROI" : "FULL")
+                .arg(trackingActif_.load() ? "ON" : "OFF")
+                .arg(gainMult, 0, 'f', 2)
+                .arg(offsetYPx, 0, 'f', 0)
                 .arg(fps, 0, 'f', 0)
                 .arg(dispFps_.load(), 0, 'f', 0)
-                .arg(camFps, 0, 'f', 0)
-                .arg(totalMs, 0, 'f', 1)
-                .arg(personnes.size())
                 .arg(displayEnemyTags.size())
                 .arg(displayAllyTags.size())
-                .arg(cibles.size())
+                .arg(errDx, 0, 'f', 0)
+                .arg(errDy, 0, 'f', 0)
                 .arg(sentRx, 0, 'f', 1)
                 .arg(sentRy, 0, 'f', 1)
                 .arg(testBanner);
@@ -1329,6 +1424,9 @@ private:
     double capFps_ = 0.0;
     std::atomic<bool> capError_{false};
     std::atomic<bool> roiActif_{false}; // FULL par défaut : échelle 1:1 avec l'entraînement de best.onnx (Z pour ROI 640)
+    std::atomic<bool> trackingActif_{true}; // Tracking tag ENEMY -> Titan Two (touche G pour ON/OFF)
+    std::atomic<double> trackingGain_{1.0}; // Multiplicateur vitesse en direct (Flèche Haut/Bas ou +/-)
+    std::atomic<double> tagOffsetYPx_{kTagAimOffsetPx}; // Décalage sous le bas du tag en pixels (Flèche Gauche/Droite)
     std::atomic<bool> bodyAsync_{false}; // SEQ par défaut : évite la sérialisation Stream 0 entre 2 threads CUDA
     std::atomic<int64_t> testRotateUntilMs_{0}; // Fin du test rotation droite touche T (steady_clock ms)
 
@@ -1354,6 +1452,52 @@ private:
 int main(int argc, char *argv[]) {
 #ifdef _WIN32
     timeBeginPeriod(1); // Précision timer Windows 1 ms au lieu de 15.6 ms
+    _putenv_s("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0");
+
+    // Configuration autonome au démarrage (lancement direct de elgato.exe sans lancer.bat)
+    const std::filesystem::path exeDir = getExecutableDir();
+    std::error_code ec;
+    if (std::filesystem::exists(exeDir / "platforms", ec)) {
+        const std::string exeDirUtf8 = exeDir.u8string();
+        const std::string platUtf8 = (exeDir / "platforms").u8string();
+        _putenv_s("QT_PLUGIN_PATH", exeDirUtf8.c_str());
+        _putenv_s("QT_QPA_PLATFORM_PLUGIN_PATH", platUtf8.c_str());
+    }
+
+    // Ajoute automatiquement les dossiers TensorRT / CUDA / cuDNN (du dossier exe ou de venv312) au PATH du processus
+    {
+        const std::filesystem::path rootDir = exeDir / ".." / "..";
+        const std::array<std::filesystem::path, 5> extraDirs = {
+            exeDir,
+            exeDir / ".." / "third_party" / "onnxruntime" / "lib",
+            rootDir / "venv312" / "Lib" / "site-packages" / "tensorrt_libs",
+            rootDir / "venv312" / "Lib" / "site-packages" / "torch" / "lib",
+            rootDir / "venv312" / "Lib" / "site-packages" / "nvidia" / "cuda_runtime" / "bin",
+        };
+        std::wstring newPath;
+        for (const auto &d : extraDirs) {
+            std::error_code dec;
+            const auto canon = std::filesystem::weakly_canonical(d, dec);
+            const auto &chosen = dec ? d : canon;
+            if (std::filesystem::exists(chosen, dec)) {
+                if (!newPath.empty()) newPath += L';';
+                newPath += chosen.wstring();
+            }
+        }
+        const DWORD curLen = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+        if (curLen > 0) {
+            std::wstring curPath(curLen, L'\0');
+            GetEnvironmentVariableW(L"PATH", curPath.data(), curLen);
+            if (!curPath.empty() && curPath.back() == L'\0') curPath.pop_back();
+            if (!curPath.empty()) {
+                if (!newPath.empty()) newPath += L';';
+                newPath += curPath;
+            }
+        }
+        if (!newPath.empty()) {
+            SetEnvironmentVariableW(L"PATH", newPath.c_str());
+        }
+    }
 #endif
     QApplication app(argc, argv);
 

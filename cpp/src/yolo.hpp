@@ -15,6 +15,12 @@
 #ifdef HAVE_ONNXRUNTIME
 #include <filesystem>
 #include <onnxruntime_cxx_api.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #endif
 
 enum class KindObjet {
@@ -52,7 +58,18 @@ public:
 
         bool hasTrt = false;
         try {
-            const std::filesystem::path cachePath = std::filesystem::current_path() / "build" / "trt_cache";
+            std::filesystem::path cachePath;
+#ifdef _WIN32
+            wchar_t exeBuf[MAX_PATH]{};
+            const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+            if (exeLen > 0 && exeLen < MAX_PATH) {
+                cachePath = std::filesystem::path(exeBuf).parent_path() / "trt_cache";
+            } else {
+                cachePath = std::filesystem::current_path() / "trt_cache";
+            }
+#else
+            cachePath = std::filesystem::current_path() / "build" / "trt_cache";
+#endif
             std::error_code ec;
             std::filesystem::create_directories(cachePath, ec);
             const std::string cacheDir = cachePath.string();

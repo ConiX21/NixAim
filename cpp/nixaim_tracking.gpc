@@ -1,0 +1,28 @@
+#pragma METAINFO("NixAim_Tracking", 1, 0, "ConiX21")
+
+fix32 cv_flag = 0.0;
+fix32 aim_x   = 0.0;
+fix32 aim_y   = 0.0;
+
+main {
+    if (gcv_ready()) {
+        gcv_read(0, &cv_flag);
+        if (cv_flag == 1.0) {
+            gcv_read(4, &aim_x);
+            gcv_read(8, &aim_y);
+        } else {
+            aim_x = 0.0;
+            aim_y = 0.0;
+        }
+    }
+
+    // Actif uniquement lorsque L2 / LT (BUTTON_8) est maintenu
+    if (get_actual(BUTTON_8) > 0.0) {
+        if (aim_x != 0.0) {
+            set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + aim_x, -100.0, 100.0));
+        }
+        if (aim_y != 0.0) {
+            set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + aim_y, -100.0, 100.0));
+        }
+    }
+}
