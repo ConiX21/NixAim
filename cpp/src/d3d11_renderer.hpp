@@ -500,10 +500,14 @@ public:
                 hy = baseY + baseH - hh - margin;
                 break;
             default:
+                if (position >= 1000) { // centré, hauteur libre : 1000 + y en repère 1080p
+                    hx = baseX + (baseW - hw) * 0.5f;
+                    hy = baseY + std::clamp((position - 1000) * baseH / 1080.0f, 0.0f, std::max(0.0f, baseH - hh));
+                }
                 break;
             }
 
-            if (position != 6) hy += (position >= 3 ? -shiftY : shiftY);
+            if (position != 6 && position < 1000) hy += (position >= 3 ? -shiftY : shiftY);
 
             D3D11_VIEWPORT hudVp{};
             hudVp.TopLeftX = std::max(0.0f, hx);

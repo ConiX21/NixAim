@@ -3,6 +3,9 @@
 
 #include <QCheckBox>
 #include <QColorDialog>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFontDatabase>
 #include <QComboBox>
 #include "ui_kit.hpp"
 #include <QHBoxLayout>
@@ -20,6 +23,14 @@ struct NoticeConfig {
     int opacity = 90;          // %
     QColor color = QColor(0, 255, 130);
     bool showZone = false;     // cadre de la zone lue, dessiné sur la vidéo
+    QString font = "Segoe UI"; // police des messages sur la vidéo
+    int reloadSize = 34;       // taille du texte RELOAD (px)
+    int reloadY = 990;         // hauteur du RELOAD depuis le haut (px, repère 1080p)
+    bool reloadHold = true;    // reste affiché tant que les balles sont sous le seuil (sinon 3 s)
+    bool reloadBlink = false;  // clignotement
+    int reloadBlinkMs = 400;   // durée allumé, puis éteint (ms)
+    bool reload = true;        // message « RELOAD » quand le chargeur est presque vide
+    int reloadPct = 25;        // seuil, en % du chargeur
     int zoneX = 1620, zoneY = 990, zoneW = 162; // repère 1920x1080, hauteur fixe 32
 };
 
@@ -46,6 +57,32 @@ public:
         connect(pos, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int v) { cfg_.position = v; apply(); });
 
         slider("Opacité", " %", 10, 100, cfg_.opacity, lay);
+
+        auto *fontLbl = new QLabel("Police du message", this);
+        fontLbl->setObjectName("muted");
+        lay->addWidget(fontLbl);
+        auto *font = new QComboBox(this);
+        font->setFocusPolicy(Qt::NoFocus);
+        font->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        font->addItems(availableFonts());
+        font->setCurrentIndex(std::max(0, font->findText(cfg_.font)));
+        font->setToolTip("Police des messages. Pour en ajouter, déposez des fichiers .ttf ou .otf dans le "
+                         "dossier « fonts » à côté de VectorAim.exe, puis relancez.");
+        lay->addWidget(font);
+        connect(font, &QComboBox::currentTextChanged, this, [this](const QString &v) { cfg_.font = v; apply(); });
+
+        auto *reload = check("Message RELOAD", cfg_.reload, lay);
+        reload->setToolTip("Affiché quand le chargeur est presque vide.");
+        connect(reload, &QCheckBox::toggled, this, [this](bool v) { cfg_.reload = v; apply(); });
+        slider("Seuil", " % du chargeur", 5, 80, cfg_.reloadPct, lay);
+        slider("Taille du RELOAD", " px", 16, 96, cfg_.reloadSize, lay);
+        slider("Hauteur du RELOAD", " px depuis le haut", 0, 1040, cfg_.reloadY, lay);
+        auto *hold = check("Tant que sous le seuil", cfg_.reloadHold, lay);
+        hold->setToolTip("Coché : affiché tant que les balles restent sous le seuil. Décoché : affiché 3 s.");
+        connect(hold, &QCheckBox::toggled, this, [this](bool v) { cfg_.reloadHold = v; apply(); });
+        auto *blink = check("Faire clignoter", cfg_.reloadBlink, lay);
+        connect(blink, &QCheckBox::toggled, this, [this](bool v) { cfg_.reloadBlink = v; apply(); });
+        slider("Rythme du clignotement", " ms", 100, 1000, cfg_.reloadBlinkMs, lay);
 
         auto *row = new QHBoxLayout();
         auto *color = button("Couleur...", row);
@@ -105,6 +142,23 @@ public:
     QWidget *zoneBox() const { return zoneBox_; }
 
 private:
+    // Polices ajoutées par l'utilisateur (dossier « fonts »), puis polices Windows au style « jeu »
+    static QStringList availableFonts() {
+        QStringList out;
+        const QDir dir(QCoreApplication::applicationDirPath() + "/fonts");
+        for (const QString &file : dir.entryList({"*.ttf", "*.otf"}, QDir::Files)) {
+            const int id = QFontDatabase::addApplicationFont(dir.filePath(file));
+            if (id >= 0) out << QFontDatabase::applicationFontFamilies(id);
+        }
+        const QStringList installed = QFontDatabase::families();
+        for (const char *name : {"Segoe UI", "Bahnschrift", "Impact", "Agency FB", "OCR A Extended", "Consolas",
+                                 "Arial Black", "Stencil"}) {
+            if (installed.contains(name)) out << name;
+        }
+        out.removeDuplicates();
+        return out;
+    }
+
     QCheckBox *check(const QString &text, bool value, QVBoxLayout *lay) {
         auto *c = new ToggleSwitch(text, this);
         c->setChecked(value);
@@ -144,6 +198,14 @@ private:
         cfg_.opacity = std::clamp(s.value("notice/opacity", cfg_.opacity).toInt(), 10, 100);
         const QColor c(s.value("notice/color", cfg_.color.name()).toString());
         if (c.isValid()) cfg_.color = c;
+        cfg_.font = s.value("notice/font", cfg_.font).toString();
+        cfg_.reload = s.value("notice/reload", cfg_.reload).toBool();
+        cfg_.reloadHold = s.value("notice/reloadHold", cfg_.reloadHold).toBool();
+        cfg_.reloadBlink = s.value("notice/reloadBlink", cfg_.reloadBlink).toBool();
+        cfg_.reloadBlinkMs = std::clamp(s.value("notice/reloadBlinkMs", cfg_.reloadBlinkMs).toInt(), 100, 1000);
+        cfg_.reloadSize = std::clamp(s.value("notice/reloadSize", cfg_.reloadSize).toInt(), 16, 96);
+        cfg_.reloadY = std::clamp(s.value("notice/reloadY", cfg_.reloadY).toInt(), 0, 1040);
+        cfg_.reloadPct = std::clamp(s.value("notice/reloadPct", cfg_.reloadPct).toInt(), 5, 80);
         cfg_.zoneX = s.value("ocr/x", cfg_.zoneX).toInt();
         cfg_.zoneY = s.value("ocr/y", cfg_.zoneY).toInt();
         cfg_.zoneW = s.value("ocr/w", cfg_.zoneW).toInt();
@@ -155,6 +217,14 @@ private:
         s.setValue("notice/position", cfg_.position);
         s.setValue("notice/opacity", cfg_.opacity);
         s.setValue("notice/color", cfg_.color.name());
+        s.setValue("notice/font", cfg_.font);
+        s.setValue("notice/reload", cfg_.reload);
+        s.setValue("notice/reloadHold", cfg_.reloadHold);
+        s.setValue("notice/reloadBlink", cfg_.reloadBlink);
+        s.setValue("notice/reloadBlinkMs", cfg_.reloadBlinkMs);
+        s.setValue("notice/reloadSize", cfg_.reloadSize);
+        s.setValue("notice/reloadY", cfg_.reloadY);
+        s.setValue("notice/reloadPct", cfg_.reloadPct);
         s.setValue("ocr/x", cfg_.zoneX);
         s.setValue("ocr/y", cfg_.zoneY);
         s.setValue("ocr/w", cfg_.zoneW);

@@ -26,10 +26,14 @@ public:
     // Thread UI : lit la dernière zone reçue. Vide si rien de récent ou de lisible.
     std::string read(const std::filesystem::path &tessdata);
 
+    // Même thread que read() : munitions du chargeur (compteur au-dessus du nom), -1 si illisible.
+    int readAmmo(const std::filesystem::path &tessdata);
+
 private:
     std::mutex mutex_;
-    cv::Mat crop_;
+    cv::Mat crop_, ammo_;
     int x_ = 1620, y_ = 990, w_ = 162;
     std::chrono::steady_clock::time_point stamp_{};
+    bool ensureApi(const std::filesystem::path &tessdata);
     std::unique_ptr<tesseract::TessBaseAPI> api_;
 };

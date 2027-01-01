@@ -16,6 +16,7 @@ void WeaponOcr::setZone(int x, int y, int w) {
     w_ = w;
     stamp_ = {}; // reprendre une copie dès l'image suivante
     crop_.release();
+    ammo_.release();
 }
 
 void WeaponOcr::offer(const cv::Mat &frame) {
@@ -28,6 +29,10 @@ void WeaponOcr::offer(const cv::Mat &frame) {
                          cv::Rect(0, 0, frame.cols, frame.rows);
     if (roi.width < 8 || roi.height < 8) return;
     frame(roi).copyTo(crop_);
+    const cv::Rect counter = cv::Rect(frame.cols * std::max(0, x_ - 10) / 1920, frame.rows * std::max(0, y_ - 45) / 1080,
+                                      frame.cols * 80 / 1920, frame.rows * 45 / 1080) &
+                             cv::Rect(0, 0, frame.cols, frame.rows);
+    if (counter.width >= 8 && counter.height >= 8) frame(counter).copyTo(ammo_);
     stamp_ = now;
 }
 
@@ -93,12 +98,7 @@ std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
         if (crop_.empty() || std::chrono::steady_clock::now() - stamp_ > std::chrono::seconds(2)) return {};
         crop = crop_.clone();
     }
-    if (!api_) {
-        auto api = std::make_unique<tesseract::TessBaseAPI>();
-        if (api->Init(tessdata.string().c_str(), "eng") != 0) return {};
-        api->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
-        api_ = std::move(api);
-    }
+    if (!ensureApi(tessdata)) return {};
 
     // Texte clair sur fond variable -> texte noir sur blanc, agrandi
     if (crop.channels() != 1) cv::cvtColor(crop, crop, cv::COLOR_BGR2GRAY);
@@ -124,4 +124,68 @@ std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
     while (!out.empty() && !std::isalnum(static_cast<unsigned char>(out.back()))) out.pop_back();
     while (!out.empty() && !std::isalnum(static_cast<unsigned char>(out.front())) && out.front() != '.') out.erase(out.begin());
     return out.size() >= 2 ? out : std::string();
+}
+
+bool WeaponOcr::ensureApi(const std::filesystem::path &tessdata) {
+    if (api_) return true;
+    auto api = std::make_unique<tesseract::TessBaseAPI>();
+    if (api->Init(tessdata.string().c_str(), "eng") != 0) return false;
+    api->SetPageSegMode(tesseract::PSM_SINGLE_LINE);
+    api_ = std::move(api);
+    return true;
+}
+
+int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
+    cv::Mat crop;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (ammo_.empty() || std::chrono::steady_clock::now() - stamp_ > std::chrono::seconds(2)) return -1;
+        crop = ammo_.clone();
+    }
+    if (!ensureApi(tessdata)) return -1;
+    // Canal le plus lumineux : un compteur rouge (chargeur presque vide) reste visible
+    if (crop.channels() != 1) {
+        std::vector<cv::Mat> ch;
+        cv::split(crop, ch);
+        crop = cv::max(ch[0], cv::max(ch[1], ch[2]));
+    }
+    const double scale = crop.rows / 45.0;
+    cv::Mat hat, bin;
+    const int k = std::max(3, static_cast<int>(15 * scale) | 1);
+    cv::morphologyEx(crop, hat, cv::MORPH_TOPHAT, cv::getStructuringElement(cv::MORPH_RECT, {k, k}));
+    double strongest = 0.0;
+    cv::minMaxLoc(hat, nullptr, &strongest);
+    if (strongest < 20.0) return -1;
+    // Deux seuils : le strict écarte les zéros de tête très pâles, le souple rattrape les fonds clairs
+    cv::Mat labels, stats, centroids;
+    for (const double ratio : {0.55, 0.4}) {
+        cv::threshold(hat, bin, strongest * ratio, 255, cv::THRESH_BINARY);
+        const int n = cv::connectedComponentsWithStats(bin, labels, stats, centroids);
+        cv::Mat clean = cv::Mat::zeros(bin.size(), CV_8U);
+        cv::Rect box;
+        for (int i = 1; i < n; ++i) {
+            const cv::Rect r(stats.at<int>(i, cv::CC_STAT_LEFT), stats.at<int>(i, cv::CC_STAT_TOP),
+                             stats.at<int>(i, cv::CC_STAT_WIDTH), stats.at<int>(i, cv::CC_STAT_HEIGHT));
+            if (r.height < 22 * scale || r.width > 30 * scale) continue; // seuls les chiffres sont aussi hauts
+            clean.setTo(255, labels == i);
+            box = box.empty() ? r : (box | r);
+        }
+        if (box.empty()) continue;
+        cv::Mat digits = 255 - clean(box);
+        const double zoom = 64.0 / digits.rows;
+        cv::resize(digits, digits, cv::Size(), zoom, zoom, cv::INTER_CUBIC);
+        cv::copyMakeBorder(digits, digits, 20, 20, 20, 20, cv::BORDER_CONSTANT, cv::Scalar(255));
+
+        api_->SetVariable("tessedit_char_whitelist", "0123456789");
+        api_->SetImage(digits.data, digits.cols, digits.rows, 1, static_cast<int>(digits.step));
+        const std::unique_ptr<char[]> raw(api_->GetUTF8Text());
+        api_->SetVariable("tessedit_char_whitelist", ""); // le nom de l'arme a besoin des lettres
+        if (!raw) continue;
+        std::string out;
+        for (const char *p = raw.get(); *p; ++p) {
+            if (std::isdigit(static_cast<unsigned char>(*p))) out += *p;
+        }
+        if (!out.empty() && out.size() <= 3) return std::stoi(out);
+    }
+    return -1;
 }
