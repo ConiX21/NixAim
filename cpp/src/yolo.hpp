@@ -157,9 +157,12 @@ public:
         inputBuffer_.resize(static_cast<size_t>(3 * taille * taille));
         memInfo_ = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-        // Pré-alloue le tenseur de sortie + Ort::IoBinding si la shape de sortie est statique (évite ~2.8 Mo d'alloc/frame)
+        // Pré-alloue le tenseur de sortie + Ort::IoBinding (fixe batch=1 si la dim 0 est dynamique, évite ~2 Mo d'alloc/frame)
         try {
             auto outShape = session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+            if (!outShape.empty() && outShape[0] <= 0) {
+                outShape[0] = 1;
+            }
             bool isStatic = !outShape.empty();
             int64_t totalOut = 1;
             for (int64_t d : outShape) {
@@ -280,9 +283,13 @@ public:
         );
 
         if (useIoBinding_) {
-            ioBinding_->BindInput(inputName_.c_str(), inputTensor);
-            session_->Run(Ort::RunOptions{nullptr}, *ioBinding_);
-            return postProcess(outputBuffer_.data(), outputShape_, imgW, imgH, echelle, padX, padY);
+            try {
+                ioBinding_->BindInput(inputName_.c_str(), inputTensor);
+                session_->Run(Ort::RunOptions{nullptr}, *ioBinding_);
+                return postProcess(outputBuffer_.data(), outputShape_, imgW, imgH, echelle, padX, padY);
+            } catch (const Ort::Exception &) {
+                useIoBinding_ = false;
+            }
         }
 
         const char *inNames[] = {inputName_.c_str()};

@@ -92,6 +92,8 @@ struct DisplayOverlayConfig {
 };
 
 struct AimOverlayConfig {
+    bool showEnemies = true;     // Overlay tags + corps + visée ennemis
+    bool showAllies = true;      // Overlay tags + corps alliés
     bool showGenericBody = true; // Cadre gris générique des personnes
     int roiShape = 0;            // 0 = Carré, 1 = Rond (impacte aussi la détection/tracking)
     int roiRadiusPx = 320;       // Rayon du ROI en pixels (défaut = 320 px -> zone 640x640)
@@ -166,29 +168,38 @@ constexpr int kModelSize       = 640; // ROI centrale 640x640 (zéro resize)
 constexpr int kTitanIndex      = 0;
 
 // Paramètres calibrés pour détection plein écran 1080p->640 (échelle exacte d'entraînement de best.onnx)
-constexpr float kConfBody      = 0.30f;
-constexpr float kConfNametag   = 0.25f;
-constexpr int kTagHoldMs       = 160; // Persistance visuelle anti-clignotement des tags/boîtes (ms)
-constexpr int kTrackHoldMs     = 80;  // Persistance courte pour le tracking (évite de tirer dans le vide)
-constexpr int kAssocMaxDx      = 200;
-constexpr int kAssocMaxDy      = 300;
-constexpr double kRatioViseeY  = 0.42;
+constexpr float kConfBody         = 0.30f;
+constexpr float kConfNametag      = 0.30f; // Seuil strict anti faux-positifs (panneaux / textes XP)
+constexpr float kConfTagMaintain  = 0.20f; // Seuil d'hystérésis pour maintenir un tag déjà accroché
+constexpr float kConfAllyAcquire  = 0.30f;
+constexpr float kConfAllyMaintain = 0.20f;
+constexpr int kTagHoldMs          = 140; // Persistance visuelle anti-clignotement des tags/boîtes (ms)
+constexpr int kTrackHoldMs        = 65;  // Persistance courte pour éviter de tirer vers le sol lors du zoom sniper
+constexpr int kAssocMaxDx         = 200;
+constexpr int kAssocMaxDy         = 300;
+constexpr double kRatioViseeY     = 0.42;
 
-// Calcul stick C++ -> Titan Two sur le tag ENEMY le plus proche du curseur (dans la zone verte centrale)
-constexpr double kTrackRadiusPx  = 320.0; // Demi-largeur de la zone de tracking (carré 640x640)
-constexpr double kGainScalePx    = 180.0; // Distance en pixels pour atteindre kMaxStick (plus petit = plus nerveux)
-constexpr double kAimDeadzonePx  = 6.0;   // Zone morte en pixels autour du curseur (évite les oscillations)
-constexpr double kMinStick       = 18.0;  // Valeur stick minimale hors zone morte (franchit la deadzone manette)
-constexpr double kMaxStick       = 85.0;  // Vitesse max envoyée au stick droit (-100..100)
-constexpr double kStickGamma     = 0.65;  // Courbe de réponse (<1 = plus réactif près du centre)
-constexpr double kSmoothStick     = 0.20;  // Lissage léger (réactif sans retard)
-constexpr double kTagAimOffsetXPx    = 0.0;   // Décalage horizontal en pixels par rapport au centre du tag ENEMY
-constexpr double kTagAimOffsetPx     = 40.0;  // Décalage vertical en pixels sous le bas du tag ENEMY (vise la tête)
-constexpr int    kDefaultRandRadPx   = 16;    // Rayon par défaut du rond de tir aléatoire (px)
-constexpr double kTestTagOriginX     = 110.0; // Centre horizontal du tag QQQ_123 dans l'image de test (228x341)
-constexpr double kTestTagOriginY     = 113.0; // Bas du texte QQQ_123 dans l'image de test (à Y=+40 -> tête à y=153)
+// Calcul stick C++ -> Titan Two (vectoriel polaire + PD asymétrique : freinage anti-cercles + boost poursuite proche)
+constexpr double kTrackRadiusPx     = 320.0; // Demi-largeur de la zone de tracking (carré 640x640)
+constexpr double kGainScalePx       = 175.0; // Distance en pixels pour pleine vitesse nominale
+constexpr double kStopDeadzonePx    = 4.0;   // Arrêt net dès qu'on est à <= 4 px du point visé
+constexpr double kStartDeadzonePx   = 6.5;   // Hystérésis : ne ré-engage qu'au-delà de 6.5 px (évite le pompage)
+constexpr double kSoftRampPx        = 12.0;  // Rampe douce près du centre (évite les dépassements en 40 ms)
+constexpr double kStickDeadzoneComp = 10.0;  // Seuil manette modéré (franchit sans provoquer d'orbite)
+constexpr double kNomMaxStick       = 70.0;  // Plafond nominal à gain = 1.0x
+constexpr double kHardMaxStick      = 100.0; // Plafond max débloqué jusqu'à 100 % sur cible proche rapide
+constexpr double kStickGamma        = 0.95;  // Courbe quasi-linéaire propre
+constexpr double kSmoothStick       = 0.10;  // Lissage minimal (évite d'ajouter du retard de phase dans la boucle)
+constexpr double kBrakeSec          = 0.035; // Freinage dérivé PD au rapprochement (~35 ms)
+constexpr double kChaseLeadSec      = 0.030; // Boost de poursuite quand la cible fuit le viseur (strafe/glissade proche)
+constexpr double kChaseMaxLeadPx    = 45.0;  // Borne de sécurité sur l'avance de poursuite
+constexpr double kTagAimOffsetXPx   = 0.0;   // Décalage horizontal par rapport au centre exact du losange jaune
+constexpr double kTagAimOffsetPx    = 22.0;  // Décalage vertical sous la pointe basse du losange (+22 px = tête)
+constexpr int    kDefaultRandRadPx  = 16;    // Rayon par défaut de la zone de tir aléatoire (px)
+constexpr double kTestTagOriginX    = 110.0; // Centre horizontal du losange jaune dans l'image de test (228x341)
+constexpr double kTestTagOriginY    = 130.0; // Pointe basse exacte du losange jaune (identique à refineEnemyTagAnchor)
 
-// Oscillateur fluide et borné dans un disque de rayon R (comportement organique humain)
+// Oscillateur fluide et borné dans une ellipse (rx, ry) — un disque est le cas rx == ry
 struct SmoothDiskOscillator {
     std::mt19937 rng{std::random_device{}()};
     double curX = 0.0;
@@ -203,49 +214,201 @@ struct SmoothDiskOscillator {
         timeLeftSec = 0.0;
     }
 
-    void pickNewGoal(double radiusPx) {
+    void pickNewGoal(double rxPx, double ryPx) {
         std::uniform_real_distribution<double> u01(0.0, 1.0);
         std::uniform_real_distribution<double> uDur(0.18, 0.42);
         constexpr double kTwoPi = 6.283185307179586;
         const double ang = u01(rng) * kTwoPi;
-        const double r = radiusPx * (0.25 + 0.75 * std::sqrt(u01(rng)));
-        goalX = std::cos(ang) * r;
-        goalY = std::sin(ang) * r;
+        const double r = 0.25 + 0.75 * std::sqrt(u01(rng));
+        goalX = std::cos(ang) * r * rxPx;
+        goalY = std::sin(ang) * r * ryPx;
         timeLeftSec = uDur(rng);
     }
 
-    void step(double dtSec, double radiusPx) {
-        if (radiusPx <= 0.5) {
+    void stepEllipse(double dtSec, double rxPx, double ryPx) {
+        if (rxPx <= 0.5 || ryPx <= 0.5) {
             reset();
             return;
         }
         dtSec = std::clamp(dtSec, 0.001, 0.1);
         timeLeftSec -= dtSec;
+        const double maxR = std::max(rxPx, ryPx);
         const double distToGoal = std::hypot(goalX - curX, goalY - curY);
-        if (timeLeftSec <= 0.0 || distToGoal < std::max(1.5, radiusPx * 0.12)) {
-            pickNewGoal(radiusPx);
+        if (timeLeftSec <= 0.0 || distToGoal < std::max(1.5, maxR * 0.12)) {
+            pickNewGoal(rxPx, ryPx);
         }
         const double alpha = 1.0 - std::exp(-dtSec * 6.5);
         curX += (goalX - curX) * alpha;
         curY += (goalY - curY) * alpha;
 
         phase += dtSec * 7.5;
-        const double micro = std::min(1.8, radiusPx * 0.08);
-        curX += std::cos(phase) * micro * dtSec * 4.0;
-        curY += std::sin(phase * 1.37) * micro * dtSec * 4.0;
+        const double microX = std::min(1.6, rxPx * 0.08);
+        const double microY = std::min(1.6, ryPx * 0.08);
+        curX += std::cos(phase) * microX * dtSec * 4.0;
+        curY += std::sin(phase * 1.37) * microY * dtSec * 4.0;
 
-        const double mag = std::hypot(curX, curY);
-        if (mag > radiusPx) {
-            const double s = radiusPx / mag;
-            curX *= s;
-            curY *= s;
+        const double norm = std::hypot(curX / rxPx, curY / ryPx);
+        if (norm > 1.0) {
+            curX /= norm;
+            curY /= norm;
         }
     }
+
+    void step(double dtSec, double radiusPx) {
+        stepEllipse(dtSec, radiusPx, radiusPx);
+    }
 };
-constexpr double kDeltaT         = 0.040;
-constexpr double kVelLissage     = 0.60;
-constexpr double kVelMaxPxS      = 1000.0;
-constexpr double kVelDeadzone    = 60.0;
+
+// Calcule la géométrie commune de la zone aléatoire selon le mode choisi :
+// 0 = Rond centré sur le point d'accroche
+// 1 = Ovale vertical (s'étend vers le bas : tête -> cou/torse, ne dépasse pas au-dessus du casque)
+// 2 = Zone libre (position X/Y indépendante du point d'accroche initial)
+inline void computeRandomZoneGeom(int mode,
+                                  double radiusPx,
+                                  double anchorOffX,
+                                  double anchorOffY,
+                                  double freeOffX,
+                                  double freeOffY,
+                                  double &outCenterDeltaX,
+                                  double &outCenterDeltaY,
+                                  double &outRx,
+                                  double &outRy) {
+    const double r = std::clamp(radiusPx, 4.0, 60.0);
+    if (mode == 1) {
+        outCenterDeltaX = 0.0;
+        outCenterDeltaY = r * 0.72;
+        outRx = std::max(4.0, r * 0.45);
+        outRy = r;
+    } else if (mode == 2) {
+        outCenterDeltaX = freeOffX - anchorOffX;
+        outCenterDeltaY = freeOffY - anchorOffY;
+        outRx = r;
+        outRy = r;
+    } else {
+        outCenterDeltaX = 0.0;
+        outCenterDeltaY = 0.0;
+        outRx = r;
+        outRy = r;
+    }
+}
+// Analyseur visuel anti-recul en temps réel (corrélation de phase 128x128 sur le plan Y 640x360, ~0.2 ms CPU) :
+// Mesure la montée verticale et la dérive horizontale du réticule lors du tir et calcule la compensation stick.
+struct VisualAntiRecoil {
+    static constexpr int kPatch = 128;
+    cv::Mat hannWin_;
+    cv::Mat prevPatch_;
+    cv::Mat curPatch_;
+    cv::Mat grayScratch_;
+    bool hasPrev_ = false;
+    double prevUpVel_ = 0.0;
+    double filtRightVel_ = 0.0;
+    double recoilHoldSec_ = 0.0;
+    double intY_ = 0.0;
+    double outRx_ = 0.0;
+    double outRy_ = 0.0;
+
+    VisualAntiRecoil() {
+        cv::createHanningWindow(hannWin_, cv::Size(kPatch, kPatch), CV_32F);
+    }
+
+    void reset() {
+        hasPrev_ = false;
+        prevUpVel_ = 0.0;
+        filtRightVel_ = 0.0;
+        recoilHoldSec_ = 0.0;
+        intY_ = 0.0;
+        outRx_ = 0.0;
+        outRy_ = 0.0;
+    }
+
+    // Retourne (compRx, compRy) : compRy > 0 tire vers le bas (contre la montée), compRx contre la dérive horizontale
+    std::pair<double, double> update(const cv::Mat &yOrBgr, bool isGray8, double dtSec, double strength) {
+        if (yOrBgr.empty() || yOrBgr.cols < kPatch + 8 || yOrBgr.rows < kPatch + 8) {
+            reset();
+            return {0.0, 0.0};
+        }
+
+        // Patch 128x128 centré en haut-milieu (évite le canon de l'arme en bas à droite et le HUD)
+        const int cx = yOrBgr.cols / 2;
+        const int cy = std::clamp(int(yOrBgr.rows * 0.42), kPatch / 2, yOrBgr.rows - kPatch / 2);
+        const cv::Rect patchRc(cx - kPatch / 2, cy - kPatch / 2, kPatch, kPatch);
+
+        if (isGray8) {
+            yOrBgr(patchRc).convertTo(curPatch_, CV_32F);
+        } else {
+            cv::cvtColor(yOrBgr(patchRc), grayScratch_, cv::COLOR_BGR2GRAY);
+            grayScratch_.convertTo(curPatch_, CV_32F);
+        }
+
+        if (!hasPrev_) {
+            curPatch_.copyTo(prevPatch_);
+            hasPrev_ = true;
+            return {0.0, 0.0};
+        }
+
+        double response = 0.0;
+        const cv::Point2d shift = cv::phaseCorrelate(prevPatch_, curPatch_, hannWin_, &response);
+        curPatch_.copyTo(prevPatch_);
+
+        dtSec = std::clamp(dtSec, 0.004, 0.08);
+        const bool validShift = (response >= 0.14) && (std::abs(shift.x) <= 26.0) && (std::abs(shift.y) <= 26.0);
+
+        if (validShift) {
+            // shift.y > 0 : le décor descend -> le réticule est monté (recul vertical)
+            // shift.x < 0 : le décor part à gauche -> le réticule a dévié à droite (recul horizontal)
+            const double upVel = shift.y / dtSec;
+            const double rightVel = -shift.x / dtSec;
+            const double upJerk = upVel - prevUpVel_;
+            prevUpVel_ = upVel;
+
+            // Détection de tir actif : montée rapide ou impulsion brusque vers le haut
+            if (upVel >= 48.0 || (upJerk >= 40.0 && upVel > 20.0)) {
+                recoilHoldSec_ = 0.16;
+            } else {
+                recoilHoldSec_ = std::max(0.0, recoilHoldSec_ - dtSec);
+            }
+
+            if (recoilHoldSec_ > 0.0) {
+                if (upVel > 8.0) {
+                    intY_ = std::clamp(intY_ + upVel * dtSec * 0.11, 0.0, 28.0);
+                } else if (upVel < -15.0) {
+                    // Évite de tirer vers le sol si on sur-compense
+                    intY_ = std::max(0.0, intY_ - std::abs(upVel) * dtSec * 0.18);
+                } else {
+                    intY_ *= std::exp(-dtSec * 2.5);
+                }
+
+                filtRightVel_ = 0.55 * filtRightVel_ + 0.45 * rightVel;
+                const double rawRy = (std::max(0.0, upVel) * 0.085 + intY_) * strength;
+                const double rawRx = (std::abs(filtRightVel_) > 15.0) ? (-filtRightVel_ * 0.055 * strength) : 0.0;
+
+                outRy_ = std::clamp(0.35 * outRy_ + 0.65 * rawRy, 0.0, 52.0);
+                outRx_ = std::clamp(0.45 * outRx_ + 0.55 * rawRx, -28.0, 28.0);
+            } else {
+                const double decay = std::exp(-dtSec * 22.0);
+                intY_ *= decay;
+                filtRightVel_ *= decay;
+                outRx_ *= decay;
+                outRy_ *= decay;
+                if (std::abs(outRx_) < 0.2) outRx_ = 0.0;
+                if (outRy_ < 0.2) outRy_ = 0.0;
+            }
+        } else {
+            recoilHoldSec_ = std::max(0.0, recoilHoldSec_ - dtSec);
+            const double decay = std::exp(-dtSec * 18.0);
+            intY_ *= decay;
+            outRx_ *= decay;
+            outRy_ *= decay;
+        }
+
+        return {outRx_, outRy_};
+    }
+};
+
+constexpr double kVelLissage     = 0.30; // Faible retard sur la vitesse de rapprochement (pour freinage PD réactif)
+constexpr double kVelMaxPxS      = 1400.0;
+constexpr double kVelDeadzone    = 25.0;
+constexpr double kTargetJumpPx   = 120.0; // Tolère une glissade proche rapide, reset sur changement de cible
 
 // Test HID manuel (touche T) : rotation à droite pendant 2 s (compatible script GPC input_test)
 constexpr double kTestRotateStick      = 50.0;
@@ -343,6 +506,37 @@ inline QImage makeBadgeImage(const QString &text, const QColor &bgColor) {
     return img;
 }
 
+inline void addEllipseLines(std::vector<D3DLineVertex> &out,
+                            double cx,
+                            double cy,
+                            double rxPx,
+                            double ryPx,
+                            int imgW,
+                            int imgH,
+                            float r,
+                            float g,
+                            float b,
+                            float a,
+                            int segs = 32) {
+    if (imgW <= 0 || imgH <= 0) return;
+    const int kSegs = std::max(12, segs);
+    constexpr double kTwoPi = 6.283185307179586;
+    for (int i = 0; i < kSegs; ++i) {
+        const double a0 = kTwoPi * i / kSegs;
+        const double a1 = kTwoPi * (i + 1) / kSegs;
+        const float px0 = float(cx + std::cos(a0) * rxPx);
+        const float py0 = float(cy + std::sin(a0) * ryPx);
+        const float px1 = float(cx + std::cos(a1) * rxPx);
+        const float py1 = float(cy + std::sin(a1) * ryPx);
+        const float x0 = (2.0f * px0 / float(imgW)) - 1.0f;
+        const float y0 = 1.0f - (2.0f * py0 / float(imgH));
+        const float x1 = (2.0f * px1 / float(imgW)) - 1.0f;
+        const float y1 = 1.0f - (2.0f * py1 / float(imgH));
+        out.push_back({x0, y0, r, g, b, a});
+        out.push_back({x1, y1, r, g, b, a});
+    }
+}
+
 inline void addCircleLines(std::vector<D3DLineVertex> &out,
                            double cx,
                            double cy,
@@ -354,23 +548,7 @@ inline void addCircleLines(std::vector<D3DLineVertex> &out,
                            float b,
                            float a,
                            int segs = 28) {
-    if (imgW <= 0 || imgH <= 0) return;
-    const int kSegs = std::max(12, segs);
-    constexpr double kTwoPi = 6.283185307179586;
-    for (int i = 0; i < kSegs; ++i) {
-        const double a0 = kTwoPi * i / kSegs;
-        const double a1 = kTwoPi * (i + 1) / kSegs;
-        const float px0 = float(cx + std::cos(a0) * radiusPx);
-        const float py0 = float(cy + std::sin(a0) * radiusPx);
-        const float px1 = float(cx + std::cos(a1) * radiusPx);
-        const float py1 = float(cy + std::sin(a1) * radiusPx);
-        const float x0 = (2.0f * px0 / float(imgW)) - 1.0f;
-        const float y0 = 1.0f - (2.0f * py0 / float(imgH));
-        const float x1 = (2.0f * px1 / float(imgW)) - 1.0f;
-        const float y1 = 1.0f - (2.0f * py1 / float(imgH));
-        out.push_back({x0, y0, r, g, b, a});
-        out.push_back({x1, y1, r, g, b, a});
-    }
+    addEllipseLines(out, cx, cy, radiusPx, radiusPx, imgW, imgH, r, g, b, a, segs);
 }
 
 inline void addPxLine(std::vector<D3DLineVertex> &out,
@@ -607,6 +785,9 @@ private:
 class AimTestPreviewWidget : public QWidget {
 public:
     std::function<void(int, int)> onOffsetPicked;
+    std::function<void(int, int)> onOffsetCommitted;
+    std::function<void(int, int)> onRandomPosPicked;
+    std::function<void(int, int)> onRandomPosCommitted;
 
     explicit AimTestPreviewWidget(QWidget *parent = nullptr) : QWidget(parent) {
         setMinimumSize(640, 360);
@@ -618,7 +799,12 @@ public:
         animTimer_->setInterval(33); // ~30 FPS pour visualiser l'oscillation fluide en temps réel
         QObject::connect(animTimer_, &QTimer::timeout, this, [this]() {
             if (!isVisible() || !randomEnabled_) return;
-            osc_.step(0.033, double(randomRadiusPx_));
+            double cdx = 0.0, cdy = 0.0, rx = 0.0, ry = 0.0;
+            computeRandomZoneGeom(randomMode_, double(randomRadiusPx_),
+                                  double(offsetX_), double(offsetY_),
+                                  double(randOffsetX_), double(randOffsetY_),
+                                  cdx, cdy, rx, ry);
+            osc_.stepEllipse(0.033, rx, ry);
             update();
         });
     }
@@ -630,9 +816,12 @@ public:
         update();
     }
 
-    void setRandomZone(bool enabled, int radiusPx) {
+    void setRandomZone(bool enabled, int mode, int radiusPx, int freeX, int freeY) {
         randomEnabled_ = enabled;
+        randomMode_ = std::clamp(mode, 0, 2);
         randomRadiusPx_ = std::clamp(radiusPx, 4, 60);
+        randOffsetX_ = std::clamp(freeX, -100, 100);
+        randOffsetY_ = std::clamp(freeY, -50, 150);
         if (!randomEnabled_) {
             osc_.reset();
             if (animTimer_) animTimer_->stop();
@@ -676,8 +865,9 @@ protected:
         p.setPen(QColor(240, 246, 252));
         const QString xStr = QString("%1%2 px").arg(offsetX_ >= 0 ? "+" : "").arg(offsetX_);
         const QString yStr = QString("%1%2 px").arg(offsetY_ >= 0 ? "+" : "").arg(offsetY_);
+        const char *modeLabel = (randomMode_ == 1) ? "Ovale" : (randomMode_ == 2 ? "Libre" : "Rond");
         const QString randStr = randomEnabled_
-                                    ? QString("    |    Tir aleatoire : ON (R=%1 px)").arg(randomRadiusPx_)
+                                    ? QString("    |    Tir aleatoire : %1 (R=%2 px)").arg(modeLabel).arg(randomRadiusPx_)
                                     : QString("    |    Tir aleatoire : OFF");
         p.drawText(topBar.adjusted(14, 0, -14, 0),
                    Qt::AlignVCenter | Qt::AlignLeft,
@@ -699,12 +889,12 @@ protected:
 
         const double scale = imgRect.width() / double(img_.width());
 
-        // Repère discret du tag QQQ_123 (origine 0, 0)
+        // Repère du tag + losange jaune (le bas y=132 correspond exactement au bas de la boîte ENEMY en jeu)
         const QRectF tagBox(
             imgRect.left() + 72.0 * scale,
             imgRect.top() + 94.0 * scale,
             67.0 * scale,
-            19.0 * scale);
+            38.0 * scale);
         QPen tagPen(QColor(250, 204, 21, 180), 1.5, Qt::DashLine);
         p.setPen(tagPen);
         p.setBrush(Qt::NoBrush);
@@ -727,22 +917,36 @@ protected:
         p.setBrush(QColor(250, 204, 21, 220));
         p.drawEllipse(originPt, 3.0, 3.0);
 
-        // Si le mode tir aléatoire est activé : affiche le rond de dispersion variable + point oscillant
+        // Si le mode tir aléatoire est activé : affiche la zone (rond centré / ovale vertical / zone libre) + point oscillant
         if (randomEnabled_) {
-            const double zoneRad = std::max(6.0, double(randomRadiusPx_) * scale);
-            p.setPen(QPen(QColor(239, 68, 68, 225), 2.0));
-            p.setBrush(QColor(239, 68, 68, 60));
-            p.drawEllipse(anchorPt, zoneRad, zoneRad);
+            double cdx = 0.0, cdy = 0.0, rx = 0.0, ry = 0.0;
+            computeRandomZoneGeom(randomMode_, double(randomRadiusPx_),
+                                  double(offsetX_), double(offsetY_),
+                                  double(randOffsetX_), double(randOffsetY_),
+                                  cdx, cdy, rx, ry);
+            const QPointF zoneCenter(anchorPt.x() + cdx * scale, anchorPt.y() + cdy * scale);
+            const double zoneRx = std::max(5.0, rx * scale);
+            const double zoneRy = std::max(5.0, ry * scale);
 
-            // Repère central discret (croix blanche au centre du rond)
-            p.setPen(QPen(QColor(255, 255, 255, 170), 1.2));
-            p.drawLine(QPointF(anchorPt.x() - 4.0, anchorPt.y()), QPointF(anchorPt.x() + 4.0, anchorPt.y()));
-            p.drawLine(QPointF(anchorPt.x(), anchorPt.y() - 4.0), QPointF(anchorPt.x(), anchorPt.y() + 4.0));
+            if (randomMode_ == 2) {
+                QPen zoneLinkPen(QColor(249, 115, 22, 190), 1.4, Qt::DotLine);
+                p.setPen(zoneLinkPen);
+                p.drawLine(anchorPt, zoneCenter);
+            }
+
+            p.setPen(QPen(QColor(239, 68, 68, 225), 2.0));
+            p.setBrush(QColor(239, 68, 68, 55));
+            p.drawEllipse(zoneCenter, zoneRx, zoneRy);
+
+            // Point d'accroche initial (vert/blanc) pour bien le distinguer de la zone aléatoire
+            p.setPen(QPen(QColor(255, 255, 255, 220), 1.5));
+            p.setBrush(QColor(34, 197, 94, 230));
+            p.drawEllipse(anchorPt, 4.5, 4.5);
 
             // Rond plein rouge en mouvement fluide dans la zone aléatoire
             const QPointF oscPt(
-                anchorPt.x() + osc_.curX * scale,
-                anchorPt.y() + osc_.curY * scale);
+                zoneCenter.x() + osc_.curX * scale,
+                zoneCenter.y() + osc_.curY * scale);
             const double dotRadius = std::clamp(scale * 4.5, 5.5, 11.0);
             p.setPen(QPen(QColor(255, 255, 255, 235), 1.8));
             p.setBrush(QColor(239, 30, 30, 245));
@@ -760,29 +964,39 @@ protected:
         hintFont.setPixelSize(11);
         p.setFont(hintFont);
         p.setPen(QColor(154, 164, 178));
-        p.drawText(QRect(12, height() - 30, width() - 24, 24),
-                   Qt::AlignCenter,
-                   "Ajustez X / Y et le rayon aleatoire a droite ou cliquez / glissez directement sur l'image");
+        const QString hint = (randomEnabled_ && randomMode_ == 2)
+                                 ? "Clic gauche : deplacer le point d'accroche (vert)   |   Clic droit : deplacer la zone aleatoire (rouge)"
+                                 : "Ajustez X / Y et le tir aleatoire a droite ou cliquez / glissez directement sur l'image";
+        p.drawText(QRect(12, height() - 30, width() - 24, 24), Qt::AlignCenter, hint);
     }
 
     void mousePressEvent(QMouseEvent *e) override {
         if (e->button() == Qt::LeftButton) {
             dragging_ = true;
-            pickAt(e->position());
+            pickAt(e->position(), false);
+        } else if (e->button() == Qt::RightButton && randomEnabled_ && randomMode_ == 2) {
+            draggingRand_ = true;
+            pickAt(e->position(), true);
         }
         QWidget::mousePressEvent(e);
     }
 
     void mouseMoveEvent(QMouseEvent *e) override {
         if (dragging_ && (e->buttons() & Qt::LeftButton)) {
-            pickAt(e->position());
+            pickAt(e->position(), false);
+        } else if (draggingRand_ && (e->buttons() & Qt::RightButton)) {
+            pickAt(e->position(), true);
         }
         QWidget::mouseMoveEvent(e);
     }
 
     void mouseReleaseEvent(QMouseEvent *e) override {
-        if (e->button() == Qt::LeftButton) {
+        if (e->button() == Qt::LeftButton && dragging_) {
             dragging_ = false;
+            if (onOffsetCommitted) onOffsetCommitted(offsetX_, offsetY_);
+        } else if (e->button() == Qt::RightButton && draggingRand_) {
+            draggingRand_ = false;
+            if (onRandomPosCommitted) onRandomPosCommitted(randOffsetX_, randOffsetY_);
         }
         QWidget::mouseReleaseEvent(e);
     }
@@ -812,28 +1026,39 @@ private:
         return QRectF(x, y, drawW, drawH);
     }
 
-    void pickAt(const QPointF &pos) {
+    void pickAt(const QPointF &pos, bool forRandomZone) {
         if (img_.isNull() || lastImgRect_.width() <= 1.0) return;
         const double scale = lastImgRect_.width() / double(img_.width());
         const double imgX = (pos.x() - lastImgRect_.left()) / scale;
         const double imgY = (pos.y() - lastImgRect_.top()) / scale;
         const int newX = std::clamp(int(std::round(imgX - kTestTagOriginX)), -100, 100);
         const int newY = std::clamp(int(std::round(imgY - kTestTagOriginY)), -50, 150);
-        offsetX_ = newX;
-        offsetY_ = newY;
-        update();
-        if (onOffsetPicked) onOffsetPicked(newX, newY);
+        if (forRandomZone) {
+            randOffsetX_ = newX;
+            randOffsetY_ = newY;
+            update();
+            if (onRandomPosPicked) onRandomPosPicked(newX, newY);
+        } else {
+            offsetX_ = newX;
+            offsetY_ = newY;
+            update();
+            if (onOffsetPicked) onOffsetPicked(newX, newY);
+        }
     }
 
     QImage img_;
     QRectF lastImgRect_;
     int offsetX_ = 0;
-    int offsetY_ = 40;
+    int offsetY_ = 22;
     bool randomEnabled_ = false;
+    int randomMode_ = 0;
     int randomRadiusPx_ = kDefaultRandRadPx;
+    int randOffsetX_ = 0;
+    int randOffsetY_ = 42;
     SmoothDiskOscillator osc_;
     QTimer *animTimer_ = nullptr;
     bool dragging_ = false;
+    bool draggingRand_ = false;
 };
 
 class Fenetre : public QWidget {
@@ -1025,9 +1250,22 @@ public:
 
         aimPreview_ = new AimTestPreviewWidget(this);
         aimPreview_->setOffset(int(std::round(tagOffsetXPx_.load())), int(std::round(tagOffsetYPx_.load())));
-        aimPreview_->setRandomZone(randomAimEnabled_.load(), randomAimRadiusPx_.load());
+        aimPreview_->setRandomZone(randomAimEnabled_.load(),
+                                   randomAimMode_.load(),
+                                   randomAimRadiusPx_.load(),
+                                   int(std::round(randomOffsetXPx_.load())),
+                                   int(std::round(randomOffsetYPx_.load())));
         aimPreview_->onOffsetPicked = [this](int xPx, int yPx) {
             setTagOffsets(xPx, yPx, false);
+        };
+        aimPreview_->onOffsetCommitted = [this](int xPx, int yPx) {
+            setTagOffsets(xPx, yPx, true);
+        };
+        aimPreview_->onRandomPosPicked = [this](int xPx, int yPx) {
+            setRandomZoneOffsets(xPx, yPx, false);
+        };
+        aimPreview_->onRandomPosCommitted = [this](int xPx, int yPx) {
+            setRandomZoneOffsets(xPx, yPx, true);
         };
 
         leftStack_ = new QStackedWidget(this);
@@ -1139,6 +1377,7 @@ public:
         aimCheckBox_->setFocusPolicy(Qt::NoFocus);
         QObject::connect(aimCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
             trackingActif_.store(checked);
+            saveSettings();
             logMessage(QString("[Aim] Aim Assist : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
         });
         aimLay->addWidget(aimCheckBox_);
@@ -1150,9 +1389,40 @@ public:
             showOverlays_.store(checked);
             overlayDirty_ = true;
             dispCv_.notify_one();
+            saveSettings();
             logMessage(QString("[Aim] Overlay : %1").arg(checked ? "ON" : "OFF"));
         });
         aimLay->addWidget(overlayCheckBox_);
+
+        auto *enemyOverlayCheck = new QCheckBox("Overlay ennemis", aimSec);
+        enemyOverlayCheck->setChecked(aimOverlayCfg_.showEnemies);
+        enemyOverlayCheck->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(enemyOverlayCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.showEnemies = checked;
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+            logMessage(QString("[Aim] Overlay ennemis : %1").arg(checked ? "ON" : "OFF"));
+        });
+        aimLay->addWidget(enemyOverlayCheck);
+
+        auto *allyOverlayCheck = new QCheckBox("Overlay allies", aimSec);
+        allyOverlayCheck->setChecked(aimOverlayCfg_.showAllies);
+        allyOverlayCheck->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(allyOverlayCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.showAllies = checked;
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+            logMessage(QString("[Aim] Overlay allies : %1").arg(checked ? "ON" : "OFF"));
+        });
+        aimLay->addWidget(allyOverlayCheck);
 
         auto *genericBodyCheck = new QCheckBox("Cadre detection personne", aimSec);
         genericBodyCheck->setChecked(aimOverlayCfg_.showGenericBody);
@@ -1164,6 +1434,7 @@ public:
             }
             overlayDirty_ = true;
             dispCv_.notify_one();
+            saveSettings();
             logMessage(QString("[Aim] Cadre generique personne : %1").arg(checked ? "ON" : "OFF"));
         });
         aimLay->addWidget(genericBodyCheck);
@@ -1219,6 +1490,7 @@ public:
             setTagOffsets(val, int(std::round(tagOffsetYPx_.load())), false);
         });
         QObject::connect(offsetXSlider_, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
             logMessage(QString("[Aim] Accroche : X=%1 px, Y=%2 px")
                            .arg(int(std::round(tagOffsetXPx_.load())))
                            .arg(int(std::round(tagOffsetYPx_.load()))));
@@ -1227,6 +1499,7 @@ public:
             setTagOffsets(int(std::round(tagOffsetXPx_.load())), val, false);
         });
         QObject::connect(offsetYSlider_, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
             logMessage(QString("[Aim] Accroche : X=%1 px, Y=%2 px")
                            .arg(int(std::round(tagOffsetXPx_.load())))
                            .arg(int(std::round(tagOffsetYPx_.load()))));
@@ -1234,19 +1507,19 @@ public:
 
         auto *anchorPresetRow = new QHBoxLayout();
         anchorPresetRow->setSpacing(6);
-        auto *headPresetBtn = new QPushButton("Tete (0, +40)", aimSec);
+        auto *headPresetBtn = new QPushButton("Tete (0, +22)", aimSec);
         headPresetBtn->setObjectName("clearBtn");
         headPresetBtn->setFocusPolicy(Qt::NoFocus);
         headPresetBtn->setCursor(Qt::PointingHandCursor);
         QObject::connect(headPresetBtn, &QPushButton::clicked, this, [this]() {
-            setTagOffsets(0, 40, true);
+            setTagOffsets(0, 22, true);
         });
-        auto *chestPresetBtn = new QPushButton("Torse (0, +75)", aimSec);
+        auto *chestPresetBtn = new QPushButton("Torse (0, +55)", aimSec);
         chestPresetBtn->setObjectName("clearBtn");
         chestPresetBtn->setFocusPolicy(Qt::NoFocus);
         chestPresetBtn->setCursor(Qt::PointingHandCursor);
         QObject::connect(chestPresetBtn, &QPushButton::clicked, this, [this]() {
-            setTagOffsets(0, 75, true);
+            setTagOffsets(0, 55, true);
         });
         anchorPresetRow->addWidget(headPresetBtn);
         anchorPresetRow->addWidget(chestPresetBtn);
@@ -1292,8 +1565,23 @@ public:
         randAimCheck->setFocusPolicy(Qt::NoFocus);
         aimLay->addWidget(randAimCheck);
 
+        auto *randModeLbl = new QLabel("Mode de zone aleatoire", aimSec);
+        randModeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        aimLay->addWidget(randModeLbl);
+
+        auto *randModeCombo = new QComboBox(aimSec);
+        randModeCombo->setFocusPolicy(Qt::NoFocus);
+        randModeCombo->addItems({
+            "Rond centre (accroche)",
+            "Ovale vertical (tete -> torse)",
+            "Zone libre (X / Y independant)"
+        });
+        randModeCombo->setCurrentIndex(std::clamp(randomAimMode_.load(), 0, 2));
+        randModeCombo->setEnabled(randomAimEnabled_.load());
+        aimLay->addWidget(randModeCombo);
+
         auto *randRadHdr = new QHBoxLayout();
-        auto *randRadLbl = new QLabel("Rayon du rond aleatoire", aimSec);
+        auto *randRadLbl = new QLabel("Taille zone aleatoire (rayon)", aimSec);
         randRadLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
         auto *randRadValLbl = new QLabel(QString("%1 px").arg(randomAimRadiusPx_.load()), aimSec);
         randRadValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
@@ -1309,30 +1597,226 @@ public:
         randRadSlider->setEnabled(randomAimEnabled_.load());
         aimLay->addWidget(randRadSlider);
 
-        QObject::connect(randAimCheck, &QCheckBox::toggled, this, [this, randRadSlider](bool checked) {
-            randomAimEnabled_.store(checked);
-            randRadSlider->setEnabled(checked);
+        // Position indépendante X / Y (affichée uniquement en mode "Zone libre")
+        auto *randFreeBox = new QWidget(aimSec);
+        randFreeBox->setStyleSheet("background: transparent;");
+        auto *randFreeLay = new QVBoxLayout(randFreeBox);
+        randFreeLay->setContentsMargins(0, 2, 0, 0);
+        randFreeLay->setSpacing(5);
+
+        const int initRandX = int(std::round(randomOffsetXPx_.load()));
+        const int initRandY = int(std::round(randomOffsetYPx_.load()));
+
+        auto *randXHdr = new QHBoxLayout();
+        auto *randXLbl = new QLabel("Zone aleatoire X", randFreeBox);
+        randXLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        randOffXValLbl_ = new QLabel(QString("%1%2 px").arg(initRandX >= 0 ? "+" : "").arg(initRandX), randFreeBox);
+        randOffXValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        randXHdr->addWidget(randXLbl);
+        randXHdr->addStretch(1);
+        randXHdr->addWidget(randOffXValLbl_);
+        randFreeLay->addLayout(randXHdr);
+
+        randOffXSlider_ = new QSlider(Qt::Horizontal, randFreeBox);
+        randOffXSlider_->setRange(-100, 100);
+        randOffXSlider_->setValue(initRandX);
+        randOffXSlider_->setFocusPolicy(Qt::NoFocus);
+        randFreeLay->addWidget(randOffXSlider_);
+
+        auto *randYHdr = new QHBoxLayout();
+        auto *randYLbl = new QLabel("Zone aleatoire Y", randFreeBox);
+        randYLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        randOffYValLbl_ = new QLabel(QString("%1%2 px").arg(initRandY >= 0 ? "+" : "").arg(initRandY), randFreeBox);
+        randOffYValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        randYHdr->addWidget(randYLbl);
+        randYHdr->addStretch(1);
+        randYHdr->addWidget(randOffYValLbl_);
+        randFreeLay->addLayout(randYHdr);
+
+        randOffYSlider_ = new QSlider(Qt::Horizontal, randFreeBox);
+        randOffYSlider_->setRange(-50, 150);
+        randOffYSlider_->setValue(initRandY);
+        randOffYSlider_->setFocusPolicy(Qt::NoFocus);
+        randFreeLay->addWidget(randOffYSlider_);
+
+        auto *randFreeHint = new QLabel("Astuce : clic droit sur l'image de test pour placer la zone", randFreeBox);
+        randFreeHint->setWordWrap(true);
+        randFreeHint->setStyleSheet("color: #6e7681; font-size: 10px; background: transparent;");
+        randFreeLay->addWidget(randFreeHint);
+
+        randFreeBox->setVisible(randomAimEnabled_.load() && randomAimMode_.load() == 2);
+        aimLay->addWidget(randFreeBox);
+
+        auto syncRandomPreview = [this]() {
             if (aimPreview_) {
-                aimPreview_->setRandomZone(checked, randomAimRadiusPx_.load());
+                aimPreview_->setRandomZone(randomAimEnabled_.load(),
+                                           randomAimMode_.load(),
+                                           randomAimRadiusPx_.load(),
+                                           int(std::round(randomOffsetXPx_.load())),
+                                           int(std::round(randomOffsetYPx_.load())));
             }
+        };
+
+        QObject::connect(randAimCheck, &QCheckBox::toggled, this, [this, randModeCombo, randRadSlider, randFreeBox, syncRandomPreview](bool checked) {
+            randomAimEnabled_.store(checked);
+            randModeCombo->setEnabled(checked);
+            randRadSlider->setEnabled(checked);
+            randFreeBox->setVisible(checked && randomAimMode_.load() == 2);
+            syncRandomPreview();
             overlayDirty_ = true;
             dispCv_.notify_one();
-            logMessage(QString("[Aim] Tir aleatoire (humain) : %1 (rayon %2 px)")
+            saveSettings();
+            logMessage(QString("[Aim] Tir aleatoire (humain) : %1 (mode=%2, rayon %3 px)")
                            .arg(checked ? "ACTIVE" : "DESACTIVE")
+                           .arg(randModeCombo->currentText())
                            .arg(randomAimRadiusPx_.load()));
         });
-        QObject::connect(randRadSlider, &QSlider::valueChanged, this, [this, randRadValLbl](int val) {
+        QObject::connect(randModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, randModeCombo, randFreeBox, syncRandomPreview](int idx) {
+            const int m = std::clamp(idx, 0, 2);
+            randomAimMode_.store(m);
+            randFreeBox->setVisible(randomAimEnabled_.load() && m == 2);
+            syncRandomPreview();
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+            logMessage(QString("[Aim] Mode tir aleatoire : %1").arg(randModeCombo->itemText(m)));
+        });
+        QObject::connect(randRadSlider, &QSlider::valueChanged, this, [this, randRadValLbl, syncRandomPreview](int val) {
             const int r = std::clamp(val, 4, 60);
             randomAimRadiusPx_.store(r);
             randRadValLbl->setText(QString("%1 px").arg(r));
-            if (aimPreview_) {
-                aimPreview_->setRandomZone(randomAimEnabled_.load(), r);
-            }
+            syncRandomPreview();
             overlayDirty_ = true;
             dispCv_.notify_one();
         });
         QObject::connect(randRadSlider, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
             logMessage(QString("[Aim] Rayon tir aleatoire : %1 px").arg(randomAimRadiusPx_.load()));
+        });
+        QObject::connect(randOffXSlider_, &QSlider::valueChanged, this, [this](int val) {
+            setRandomZoneOffsets(val, int(std::round(randomOffsetYPx_.load())), false);
+        });
+        QObject::connect(randOffXSlider_, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
+            logMessage(QString("[Aim] Zone aleatoire : X=%1 px, Y=%2 px")
+                           .arg(int(std::round(randomOffsetXPx_.load())))
+                           .arg(int(std::round(randomOffsetYPx_.load()))));
+        });
+        QObject::connect(randOffYSlider_, &QSlider::valueChanged, this, [this](int val) {
+            setRandomZoneOffsets(int(std::round(randomOffsetXPx_.load())), val, false);
+        });
+        QObject::connect(randOffYSlider_, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
+            logMessage(QString("[Aim] Zone aleatoire : X=%1 px, Y=%2 px")
+                           .arg(int(std::round(randomOffsetXPx_.load())))
+                           .arg(int(std::round(randomOffsetYPx_.load()))));
+        });
+
+        // Vitesse / Douceur du tracking (presets Sniper / Normal / Rapide)
+        auto *gainSep = new QFrame(aimSec);
+        gainSep->setFrameShape(QFrame::HLine);
+        gainSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
+        aimLay->addWidget(gainSep);
+
+        auto *gainHdr = new QHBoxLayout();
+        auto *gainLbl = new QLabel("Vitesse du tracking", aimSec);
+        gainLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        gainValLbl_ = new QLabel(QString("%1x").arg(trackingGain_.load(), 0, 'f', 2), aimSec);
+        gainValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        gainHdr->addWidget(gainLbl);
+        gainHdr->addStretch(1);
+        gainHdr->addWidget(gainValLbl_);
+        aimLay->addLayout(gainHdr);
+
+        gainSlider_ = new QSlider(Qt::Horizontal, aimSec);
+        gainSlider_->setRange(25, 200);
+        gainSlider_->setValue(std::clamp(int(std::round(trackingGain_.load() * 100.0)), 25, 200));
+        gainSlider_->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(gainSlider_);
+
+        QObject::connect(gainSlider_, &QSlider::valueChanged, this, [this](int val) {
+            setTrackingGain(val / 100.0, false);
+        });
+        QObject::connect(gainSlider_, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
+            logMessage(QString("[Aim] Vitesse tracking : %1x").arg(trackingGain_.load(), 0, 'f', 2));
+        });
+
+        auto *gainPresetRow = new QHBoxLayout();
+        gainPresetRow->setSpacing(6);
+        const std::array<std::pair<const char *, double>, 3> gainPresets = {{
+            {"Sniper", 0.55},
+            {"Normal", 1.00},
+            {"Rapide", 1.45}
+        }};
+        for (const auto &gp : gainPresets) {
+            auto *btn = new QPushButton(gp.first, aimSec);
+            btn->setObjectName("clearBtn");
+            btn->setFocusPolicy(Qt::NoFocus);
+            btn->setCursor(Qt::PointingHandCursor);
+            const double val = gp.second;
+            QObject::connect(btn, &QPushButton::clicked, this, [this, val]() {
+                setTrackingGain(val, true);
+            });
+            gainPresetRow->addWidget(btn);
+        }
+        aimLay->addLayout(gainPresetRow);
+
+        // Case à cocher : Boost de poursuite (cibles proches rapides / strafe / glissade)
+        auto *chaseBoostCheck = new QCheckBox("Boost poursuite (cible proche)", aimSec);
+        chaseBoostCheck->setChecked(chaseBoostEnabled_.load());
+        chaseBoostCheck->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(chaseBoostCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            chaseBoostEnabled_.store(checked);
+            saveSettings();
+            logMessage(QString("[Aim] Boost poursuite : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
+        });
+        aimLay->addWidget(chaseBoostCheck);
+
+        // Anti-recul automatique par analyse visuelle (vertical + horizontal)
+        auto *recoilSep = new QFrame(aimSec);
+        recoilSep->setFrameShape(QFrame::HLine);
+        recoilSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
+        aimLay->addWidget(recoilSep);
+
+        auto *antiRecoilCheck = new QCheckBox("Anti-recul auto (vision)", aimSec);
+        antiRecoilCheck->setChecked(antiRecoilEnabled_.load());
+        antiRecoilCheck->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(antiRecoilCheck);
+
+        auto *recoilHdr = new QHBoxLayout();
+        auto *recoilLbl = new QLabel("Force anti-recul", aimSec);
+        recoilLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *recoilValLbl = new QLabel(QString("%1x").arg(antiRecoilStrength_.load(), 0, 'f', 2), aimSec);
+        recoilValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        recoilHdr->addWidget(recoilLbl);
+        recoilHdr->addStretch(1);
+        recoilHdr->addWidget(recoilValLbl);
+        aimLay->addLayout(recoilHdr);
+
+        auto *recoilSlider = new QSlider(Qt::Horizontal, aimSec);
+        recoilSlider->setRange(20, 200);
+        recoilSlider->setValue(std::clamp(int(std::round(antiRecoilStrength_.load() * 100.0)), 20, 200));
+        recoilSlider->setFocusPolicy(Qt::NoFocus);
+        recoilSlider->setEnabled(antiRecoilEnabled_.load());
+        aimLay->addWidget(recoilSlider);
+
+        QObject::connect(antiRecoilCheck, &QCheckBox::toggled, this, [this, recoilSlider](bool checked) {
+            antiRecoilEnabled_.store(checked);
+            recoilSlider->setEnabled(checked);
+            saveSettings();
+            logMessage(QString("[Aim] Anti-recul auto (vision) : %1 (force %2x)")
+                           .arg(checked ? "ACTIVE" : "DESACTIVE")
+                           .arg(antiRecoilStrength_.load(), 0, 'f', 2));
+        });
+        QObject::connect(recoilSlider, &QSlider::valueChanged, this, [this, recoilValLbl](int val) {
+            const double s = std::clamp(val / 100.0, 0.20, 2.00);
+            antiRecoilStrength_.store(s);
+            recoilValLbl->setText(QString("%1x").arg(s, 0, 'f', 2));
+        });
+        QObject::connect(recoilSlider, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
+            logMessage(QString("[Aim] Force anti-recul : %1x").arg(antiRecoilStrength_.load(), 0, 'f', 2));
         });
 
         auto *roiSep = new QFrame(aimSec);
@@ -2013,13 +2497,11 @@ protected:
         }
         case Qt::Key_Up:
         case Qt::Key_Plus:
-            trackingGain_.store(std::min(2.50, trackingGain_.load() + 0.15));
-            logMessage(QString("[Tracking] Vitesse = %1x").arg(trackingGain_.load(), 0, 'f', 2));
+            setTrackingGain(trackingGain_.load() + 0.15, true);
             break;
         case Qt::Key_Down:
         case Qt::Key_Minus:
-            trackingGain_.store(std::max(0.25, trackingGain_.load() - 0.15));
-            logMessage(QString("[Tracking] Vitesse = %1x").arg(trackingGain_.load(), 0, 'f', 2));
+            setTrackingGain(trackingGain_.load() - 0.15, true);
             break;
         case Qt::Key_Right:
             setTagOffsets(int(std::round(tagOffsetXPx_.load())),
@@ -2086,6 +2568,8 @@ private:
         // Aim Configuration
         trackingActif_.store(s.value("aim/enabled", trackingActif_.load()).toBool());
         showOverlays_.store(s.value("aim/showOverlay", showOverlays_.load()).toBool());
+        aimOverlayCfg_.showEnemies     = s.value("aim/showEnemies", aimOverlayCfg_.showEnemies).toBool();
+        aimOverlayCfg_.showAllies      = s.value("aim/showAllies", aimOverlayCfg_.showAllies).toBool();
         aimOverlayCfg_.showGenericBody = s.value("aim/showGenericBody", aimOverlayCfg_.showGenericBody).toBool();
         aimOverlayCfg_.roiShape        = std::clamp(s.value("aim/roiShape", aimOverlayCfg_.roiShape).toInt(), 0, 1);
         aimOverlayCfg_.roiRadiusPx     = std::clamp(s.value("aim/roiRadiusPx", aimOverlayCfg_.roiRadiusPx).toInt(), 80, 500);
@@ -2096,10 +2580,16 @@ private:
             if (c.isValid()) aimOverlayCfg_.roiColor = c;
         }
         trackingGain_.store(std::clamp(s.value("aim/gain", trackingGain_.load()).toDouble(), 0.25, 2.50));
+        chaseBoostEnabled_.store(s.value("aim/chaseBoost", chaseBoostEnabled_.load()).toBool());
+        antiRecoilEnabled_.store(s.value("aim/antiRecoil", antiRecoilEnabled_.load()).toBool());
+        antiRecoilStrength_.store(std::clamp(s.value("aim/antiRecoilStrength", antiRecoilStrength_.load()).toDouble(), 0.20, 2.00));
         tagOffsetXPx_.store(std::clamp(s.value("aim/offsetXPx", tagOffsetXPx_.load()).toDouble(), -100.0, 100.0));
         tagOffsetYPx_.store(std::clamp(s.value("aim/offsetYPx", tagOffsetYPx_.load()).toDouble(), -50.0, 150.0));
         randomAimEnabled_.store(s.value("aim/randomEnabled", randomAimEnabled_.load()).toBool());
+        randomAimMode_.store(std::clamp(s.value("aim/randomMode", randomAimMode_.load()).toInt(), 0, 2));
         randomAimRadiusPx_.store(std::clamp(s.value("aim/randomRadiusPx", randomAimRadiusPx_.load()).toInt(), 4, 60));
+        randomOffsetXPx_.store(std::clamp(s.value("aim/randomOffsetXPx", randomOffsetXPx_.load()).toDouble(), -100.0, 100.0));
+        randomOffsetYPx_.store(std::clamp(s.value("aim/randomOffsetYPx", randomOffsetYPx_.load()).toDouble(), -50.0, 150.0));
 
         // Jeu
         const QString savedGameId = s.value("game/id", "").toString();
@@ -2133,6 +2623,8 @@ private:
 
         {
             std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+            s.setValue("aim/showEnemies", aimOverlayCfg_.showEnemies);
+            s.setValue("aim/showAllies", aimOverlayCfg_.showAllies);
             s.setValue("aim/showGenericBody", aimOverlayCfg_.showGenericBody);
             s.setValue("aim/roiShape", aimOverlayCfg_.roiShape);
             s.setValue("aim/roiRadiusPx", aimOverlayCfg_.roiRadiusPx);
@@ -2141,10 +2633,16 @@ private:
         s.setValue("aim/enabled", trackingActif_.load());
         s.setValue("aim/showOverlay", showOverlays_.load());
         s.setValue("aim/gain", trackingGain_.load());
+        s.setValue("aim/chaseBoost", chaseBoostEnabled_.load());
+        s.setValue("aim/antiRecoil", antiRecoilEnabled_.load());
+        s.setValue("aim/antiRecoilStrength", antiRecoilStrength_.load());
         s.setValue("aim/offsetXPx", tagOffsetXPx_.load());
         s.setValue("aim/offsetYPx", tagOffsetYPx_.load());
         s.setValue("aim/randomEnabled", randomAimEnabled_.load());
+        s.setValue("aim/randomMode", randomAimMode_.load());
         s.setValue("aim/randomRadiusPx", randomAimRadiusPx_.load());
+        s.setValue("aim/randomOffsetXPx", randomOffsetXPx_.load());
+        s.setValue("aim/randomOffsetYPx", randomOffsetYPx_.load());
 
         const int gIdx = activeGameIdx_.load();
         if (gIdx >= 0 && gIdx < static_cast<int>(games_.size())) {
@@ -2178,9 +2676,65 @@ private:
             aimPreview_->setOffset(cx, cy);
         }
         if (logIt) {
+            saveSettings();
             logMessage(QString("[Aim] Accroche : X=%1%2 px, Y=%3%4 px")
                            .arg(cx >= 0 ? "+" : "").arg(cx)
                            .arg(cy >= 0 ? "+" : "").arg(cy));
+        }
+    }
+
+    void setRandomZoneOffsets(int xPx, int yPx, bool logIt) {
+        const int cx = std::clamp(xPx, -100, 100);
+        const int cy = std::clamp(yPx, -50, 150);
+        randomOffsetXPx_.store(static_cast<double>(cx));
+        randomOffsetYPx_.store(static_cast<double>(cy));
+        if (randOffXSlider_ && randOffXSlider_->value() != cx) {
+            randOffXSlider_->blockSignals(true);
+            randOffXSlider_->setValue(cx);
+            randOffXSlider_->blockSignals(false);
+        }
+        if (randOffYSlider_ && randOffYSlider_->value() != cy) {
+            randOffYSlider_->blockSignals(true);
+            randOffYSlider_->setValue(cy);
+            randOffYSlider_->blockSignals(false);
+        }
+        if (randOffXValLbl_) {
+            randOffXValLbl_->setText(QString("%1%2 px").arg(cx >= 0 ? "+" : "").arg(cx));
+        }
+        if (randOffYValLbl_) {
+            randOffYValLbl_->setText(QString("%1%2 px").arg(cy >= 0 ? "+" : "").arg(cy));
+        }
+        if (aimPreview_) {
+            aimPreview_->setRandomZone(randomAimEnabled_.load(),
+                                       randomAimMode_.load(),
+                                       randomAimRadiusPx_.load(),
+                                       cx, cy);
+        }
+        overlayDirty_ = true;
+        dispCv_.notify_one();
+        if (logIt) {
+            saveSettings();
+            logMessage(QString("[Aim] Zone aleatoire : X=%1%2 px, Y=%3%4 px")
+                           .arg(cx >= 0 ? "+" : "").arg(cx)
+                           .arg(cy >= 0 ? "+" : "").arg(cy));
+        }
+    }
+
+    void setTrackingGain(double gain, bool logIt) {
+        const double g = std::clamp(gain, 0.25, 2.00);
+        trackingGain_.store(g);
+        const int sliderVal = int(std::round(g * 100.0));
+        if (gainSlider_ && gainSlider_->value() != sliderVal) {
+            gainSlider_->blockSignals(true);
+            gainSlider_->setValue(sliderVal);
+            gainSlider_->blockSignals(false);
+        }
+        if (gainValLbl_) {
+            gainValLbl_->setText(QString("%1x").arg(g, 0, 'f', 2));
+        }
+        if (logIt) {
+            saveSettings();
+            logMessage(QString("[Aim] Vitesse tracking : %1x").arg(g, 0, 'f', 2));
         }
     }
 
@@ -2199,7 +2753,11 @@ private:
         }
         if (enabled && aimPreview_) {
             aimPreview_->setOffset(int(std::round(tagOffsetXPx_.load())), int(std::round(tagOffsetYPx_.load())));
-            aimPreview_->setRandomZone(randomAimEnabled_.load(), randomAimRadiusPx_.load());
+            aimPreview_->setRandomZone(randomAimEnabled_.load(),
+                                       randomAimMode_.load(),
+                                       randomAimRadiusPx_.load(),
+                                       int(std::round(randomOffsetXPx_.load())),
+                                       int(std::round(randomOffsetYPx_.load())));
             aimPreview_->update();
         } else {
             overlayDirty_ = true;
@@ -2560,41 +3118,52 @@ private:
                         addRectLines(lineVerts, r, vidW, vidH, 0.45f, 0.45f, 0.45f, 0.75f);
                     }
                 }
-                for (const auto &b : corpsAlliesRecus_) {
-                    addThickRectLines(lineVerts, b, vidW, vidH, 0.0f, 0.75f, 1.0f, 0.95f);
-                }
-                for (const auto &b : corpsEnnemisRecus_) {
-                    addThickRectLines(lineVerts, b, vidW, vidH, 1.0f, 0.15f, 0.15f, 0.95f);
-                }
-                for (const auto &a : tagsAlliesRecus_) {
-                    addThickRectLines(lineVerts, a, vidW, vidH, 0.0f, 0.75f, 1.0f, 1.0f);
-                    overlayLabels.push_back({static_cast<float>(a.x), static_cast<float>(a.y), 0});
-                }
-                for (const auto &t : tagsRecus_) {
-                    addThickRectLines(lineVerts, t, vidW, vidH, 1.0f, 0.12f, 0.12f, 1.0f);
-                    overlayLabels.push_back({static_cast<float>(t.x), static_cast<float>(t.y), 1});
-                }
-                for (const auto &c : ciblesRecues_) {
-                    if (randomAimEnabled_.load()) {
-                        const double rrPx = static_cast<double>(std::clamp(randomAimRadiusPx_.load(), 4, 60));
-                        addCircleLines(lineVerts, c.x, c.y, rrPx, vidW, vidH, 1.0f, 0.30f, 0.25f, 0.90f, 36);
+                if (aimCfg.showAllies) {
+                    for (const auto &b : corpsAlliesRecus_) {
+                        addThickRectLines(lineVerts, b, vidW, vidH, 0.0f, 0.75f, 1.0f, 0.95f);
                     }
-                    addCircleLines(lineVerts, c.x, c.y, 8.0, vidW, vidH, 0.0f, 1.0f, 0.0f, 1.0f);
-                    // Ligne de visée du centre vers la cible (ou vers le point oscillant si actif)
-                    const double lineTx = hasPredRecu_ ? predXRecu_ : c.x;
-                    const double lineTy = hasPredRecu_ ? predYRecu_ : c.y;
-                    const float x0 = 0.0f;
-                    const float y0 = 0.0f;
-                    const float x1 = (2.0f * float(lineTx) / float(vidW)) - 1.0f;
-                    const float y1 = 1.0f - (2.0f * float(lineTy) / float(vidH));
-                    lineVerts.push_back({x0, y0, 0.0f, 1.0f, 0.0f, 0.75f});
-                    lineVerts.push_back({x1, y1, 0.0f, 1.0f, 0.0f, 0.75f});
+                    for (const auto &a : tagsAlliesRecus_) {
+                        addThickRectLines(lineVerts, a, vidW, vidH, 0.0f, 0.75f, 1.0f, 1.0f);
+                        overlayLabels.push_back({static_cast<float>(a.x), static_cast<float>(a.y), 0});
+                    }
                 }
-                if (hasPredRecu_) {
-                    if (randomAimEnabled_.load()) {
-                        addFilledDot(lineVerts, predXRecu_, predYRecu_, 4.5, vidW, vidH, 1.0f, 0.18f, 0.18f, 1.0f);
-                    } else {
-                        addCircleLines(lineVerts, predXRecu_, predYRecu_, 5.0, vidW, vidH, 0.0f, 1.0f, 1.0f, 1.0f);
+                if (aimCfg.showEnemies) {
+                    for (const auto &b : corpsEnnemisRecus_) {
+                        addThickRectLines(lineVerts, b, vidW, vidH, 1.0f, 0.15f, 0.15f, 0.95f);
+                    }
+                    for (const auto &t : tagsRecus_) {
+                        addThickRectLines(lineVerts, t, vidW, vidH, 1.0f, 0.12f, 0.12f, 1.0f);
+                        overlayLabels.push_back({static_cast<float>(t.x), static_cast<float>(t.y), 1});
+                    }
+                    for (const auto &c : ciblesRecues_) {
+                        if (randomAimEnabled_.load()) {
+                            double cdx = 0.0, cdy = 0.0, rx = 0.0, ry = 0.0;
+                            computeRandomZoneGeom(randomAimMode_.load(),
+                                                  static_cast<double>(randomAimRadiusPx_.load()),
+                                                  tagOffsetXPx_.load(),
+                                                  tagOffsetYPx_.load(),
+                                                  randomOffsetXPx_.load(),
+                                                  randomOffsetYPx_.load(),
+                                                  cdx, cdy, rx, ry);
+                            addEllipseLines(lineVerts, c.x + cdx, c.y + cdy, rx, ry, vidW, vidH, 1.0f, 0.30f, 0.25f, 0.90f, 36);
+                        }
+                        addCircleLines(lineVerts, c.x, c.y, 8.0, vidW, vidH, 0.0f, 1.0f, 0.0f, 1.0f);
+                        // Ligne de visée du centre vers la cible (ou vers le point oscillant si actif)
+                        const double lineTx = hasPredRecu_ ? predXRecu_ : c.x;
+                        const double lineTy = hasPredRecu_ ? predYRecu_ : c.y;
+                        const float x0 = 0.0f;
+                        const float y0 = 0.0f;
+                        const float x1 = (2.0f * float(lineTx) / float(vidW)) - 1.0f;
+                        const float y1 = 1.0f - (2.0f * float(lineTy) / float(vidH));
+                        lineVerts.push_back({x0, y0, 0.0f, 1.0f, 0.0f, 0.75f});
+                        lineVerts.push_back({x1, y1, 0.0f, 1.0f, 0.0f, 0.75f});
+                    }
+                    if (hasPredRecu_) {
+                        if (randomAimEnabled_.load()) {
+                            addFilledDot(lineVerts, predXRecu_, predYRecu_, 4.5, vidW, vidH, 1.0f, 0.18f, 0.18f, 1.0f);
+                        } else {
+                            addCircleLines(lineVerts, predXRecu_, predYRecu_, 5.0, vidW, vidH, 0.0f, 1.0f, 1.0f, 1.0f);
+                        }
                     }
                 }
             }
@@ -2818,7 +3387,8 @@ private:
                 newBody->classeTagEnnemi = -1;
 
                 auto newTag = std::make_unique<Yolo>(tagModelPath, kModelSize);
-                newTag->seuil = activeProfile.confTag;
+                // Seuil bas côté NMS, filtrage par hystérésis (kConfNametag / kConfTagMaintain) côté tracking
+                newTag->seuil = std::min(activeProfile.confTag, kConfTagMaintain);
                 newTag->classePersonne = -1;
                 newTag->classeTagAllie = 0;
                 newTag->classeTagEnnemi = 1;
@@ -2928,13 +3498,24 @@ private:
         cv::Mat fullNv12Small;
         cv::Mat frameInferBgr;
 
-        // Anti-clignotement visuel pour les tags ALLY / ENEMY (maintien kTagHoldMs ms en cas de miss isolé)
+        // Anti-clignotement visuel + ancrage exact sur la pointe basse du losange jaune (indépendant du cadre texte)
         struct HeldTag {
             cv::Rect rect;
+            double anchorX = 0.0;
+            double anchorY = 0.0;
             std::chrono::steady_clock::time_point lastSeen;
+        };
+        struct DetectedTag {
+            cv::Rect rect;
+            double anchorX = 0.0;
+            double anchorY = 0.0;
         };
         std::vector<HeldTag> heldEnemyTags;
         std::vector<HeldTag> heldAllyTags;
+        std::vector<std::pair<int, int>> yellowPtsScratch;
+        yellowPtsScratch.reserve(512);
+        std::vector<int> diaXsScratch;
+        diaXsScratch.reserve(128);
 
         uint64_t lastSeq = 0;
         double camFps = 0.0;
@@ -2943,18 +3524,25 @@ private:
         auto lastT2Retry = yoloT0;
         double fps = 0.0;
 
-        // État feedforward & lissage stick (identique à test_model_on_elgato.py)
+        // État contrôleur PD (freinage dérivé + hystérésis stop anti-cercles)
         bool hasPrevCible = false;
         double prevCibleX = 0.0;
         double prevCibleY = 0.0;
         std::chrono::steady_clock::time_point prevCibleTime{};
-        double vx = 0.0;
-        double vy = 0.0;
+        double dErrX = 0.0;
+        double dErrY = 0.0;
+        bool inDeadzone = false;
         double smoothRx = 0.0;
         double smoothRy = 0.0;
+        double randBlend = 0.0; // Fondu 0..1 : l'oscillation aléatoire ne s'engage qu'une fois verrouillé sur la cible
+        bool wasLocked = false;
         bool testRotateWasActive = false;
+        uint64_t bodyFrameCounter = 0;
+        std::vector<cv::Rect> cachedPersonnes;
         SmoothDiskOscillator randOsc;
         auto lastRandTime = std::chrono::steady_clock::now();
+        VisualAntiRecoil antiRecoil;
+        auto lastRecoilTime = std::chrono::steady_clock::now();
 
         auto getTestRotate = [&]() -> std::pair<bool, double> {
             const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2976,7 +3564,9 @@ private:
                 loadGameModels(activeGameIdx_.load(), false);
                 heldEnemyTags.clear();
                 heldAllyTags.clear();
+                cachedPersonnes.clear();
                 hasPrevCible = false;
+                wasLocked = false;
                 smoothRx = 0.0;
                 smoothRy = 0.0;
             }
@@ -3132,98 +3722,29 @@ private:
             double echelle = 1.0;
             int padX = 0;
             int padY = 0;
-            std::vector<cv::Rect> personnes;
             std::vector<Objet> objetsTag;
-            double bodyMs = 0.0;
             double tagMs = 0.0;
-            const bool asyncMode = bodyAsync_.load();
 
+            // 1) PRIORITÉ ABSOLUE AU TRACKING : exécute tag.vam EN PREMIER (jamais bloqué par body.vam)
 #ifdef HAVE_ONNXRUNTIME
             Yolo::prepareBlob(frameInfer, kModelSize, sharedBlobMat, scratchRedim, scratchCarre, echelle, padX, padY);
             const float *blobPtr = sharedBlobMat.ptr<float>();
             const size_t blobElems = sharedBlobMat.total();
 
-            if (!asyncMode) {
-                const auto tb0 = std::chrono::steady_clock::now();
-                const auto objsB = yoloBody->detecteBlob(blobPtr, blobElems,
-                                                         frameInfer.cols, frameInfer.rows, echelle, padX, padY);
-                const auto tb1 = std::chrono::steady_clock::now();
-                objetsTag = yoloTag->detecteBlob(blobPtr, blobElems,
-                                                 frameInfer.cols, frameInfer.rows, echelle, padX, padY);
-                const auto tb2 = std::chrono::steady_clock::now();
-
-                bodyMs = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
-                tagMs  = std::chrono::duration<double, std::milli>(tb2 - tb1).count();
-                personnes.reserve(objsB.size());
-                for (const auto &o : objsB) {
-                    if (o.type == KindObjet::Personne) {
-                        cv::Rect r(
-                            int(std::round(o.rectangle.x * mapScaleX)) + roiRect.x,
-                            int(std::round(o.rectangle.y * mapScaleY)) + roiRect.y,
-                            int(std::round(o.rectangle.width * mapScaleX)),
-                            int(std::round(o.rectangle.height * mapScaleY))
-                        );
-                        personnes.push_back(r);
-                    }
-                }
-            } else {
-                bool launchedBody = false;
-                {
-                    std::unique_lock<std::mutex> lk(bodyMtx);
-                    if (!bodyBusy) {
-                        bodyBlobBuf.assign(blobPtr, blobPtr + blobElems);
-                        bodyImgW = frameInfer.cols;
-                        bodyImgH = frameInfer.rows;
-                        bodyEchelle = echelle;
-                        bodyPadX = padX;
-                        bodyPadY = padY;
-                        bodyMapScaleX = mapScaleX;
-                        bodyMapScaleY = mapScaleY;
-                        bodyRoiOffset = roiRect;
-                        bodyBusy = true;
-                        bodyDone = false;
-                        bodyRun = true;
-                        launchedBody = true;
-                    }
-                }
-                if (launchedBody) {
-                    bodyCv.notify_one();
-                }
-
-                const auto tt0 = std::chrono::steady_clock::now();
-                objetsTag = yoloTag->detecteBlob(blobPtr, blobElems,
-                                                 frameInfer.cols, frameInfer.rows, echelle, padX, padY);
-                const auto tt1 = std::chrono::steady_clock::now();
-                tagMs = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
-
-                {
-                    std::lock_guard<std::mutex> lk(bodyMtx);
-                    personnes = latestPersonnes;
-                    bodyMs = latestBodyMs;
-                }
-            }
+            const auto tt0 = std::chrono::steady_clock::now();
+            objetsTag = yoloTag->detecteBlob(blobPtr, blobElems,
+                                             frameInfer.cols, frameInfer.rows, echelle, padX, padY);
+            const auto tt1 = std::chrono::steady_clock::now();
+            tagMs = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
 #else
-            const auto tb0 = std::chrono::steady_clock::now();
-            const auto objetsBody = yoloBody->detecte(frameInfer);
-            const auto tb1 = std::chrono::steady_clock::now();
+            const auto tt0 = std::chrono::steady_clock::now();
             objetsTag = yoloTag->detecte(frameInfer);
-            const auto tb2 = std::chrono::steady_clock::now();
-            bodyMs = std::chrono::duration<double, std::milli>(tb1 - tb0).count();
-            tagMs = std::chrono::duration<double, std::milli>(tb2 - tb1).count();
-            for (const auto &obj : objetsBody) {
-                if (obj.type == KindObjet::Personne) {
-                    cv::Rect r(
-                        int(std::round(obj.rectangle.x * mapScaleX)) + roiRect.x,
-                        int(std::round(obj.rectangle.y * mapScaleY)) + roiRect.y,
-                        int(std::round(obj.rectangle.width * mapScaleX)),
-                        int(std::round(obj.rectangle.height * mapScaleY))
-                    );
-                    personnes.push_back(r);
-                }
-            }
+            const auto tt1 = std::chrono::steady_clock::now();
+            tagMs = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
 #endif
             const auto tEnd = std::chrono::steady_clock::now();
-            const double totalMs = std::chrono::duration<double, std::milli>(tEnd - t0).count();
+            (void)t0;
+            (void)tagMs;
 
             const double cx0 = frameW * 0.5;
             const double cy0 = frameH * 0.5;
@@ -3238,20 +3759,94 @@ private:
                 return std::abs(dx) <= roiRad && std::abs(dy) <= roiRad;
             };
 
-            // Filtre les détections génériques de personnes selon la forme du ROI (Carré / Rond)
-            personnes.erase(
-                std::remove_if(personnes.begin(), personnes.end(), [&](const cv::Rect &p) {
-                    return !isInsideRoi(p.x + p.width * 0.5, p.y + p.height * 0.5);
-                }),
-                personnes.end());
+            auto matchesHeldTag = [&](const std::vector<HeldTag> &held, const cv::Rect &r) -> bool {
+                const double rcx = r.x + r.width * 0.5;
+                const double rcy = r.y + r.height * 0.5;
+                for (const auto &h : held) {
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.lastSeen).count() > kTagHoldMs) {
+                        continue;
+                    }
+                    const double hcx = h.rect.x + h.rect.width * 0.5;
+                    const double hcy = h.rect.y + h.rect.height * 0.5;
+                    if (std::hypot(rcx - hcx, rcy - hcy) < 95.0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
 
-            std::vector<cv::Rect> tagsAlliesRects;
-            std::vector<cv::Rect> tagsRects;
-            std::vector<Objet> tagsEnnemis;
+            // Vérification couleur jaune nametag + ancrage exact sur la pointe basse du losange jaune en 1080p brut :
+            // 1) Élimine les artefacts ENEMY (caméras, panneaux, coins de lunette)
+            // 2) Verrouille toujours (anchorX, anchorY) sur le losange jaune (jamais 20 px trop haut si seul le texte est détecté)
+            auto refineEnemyTagAnchor = [&](const cv::Rect &rc, int minYellowBlocks, double &outAnchorX, double &outAnchorY) -> bool {
+                if (rc.width < 10 || rc.height < 6 || rc.width > 260 || rc.height > 120) return false;
+                const int x1 = std::max(0, rc.x - 8);
+                const int y1 = std::max(0, rc.y - 18);
+                const int x2 = std::min(frameW, rc.x + rc.width + 8);
+                const int y2 = std::min(frameH, rc.y + rc.height + 24);
+                if (x2 <= x1 || y2 <= y1) return false;
+
+                yellowPtsScratch.clear();
+                if (slot.isNv12) {
+                    const uint8_t *yPlane = slot.data.data;
+                    const uint8_t *uvPlane = yPlane + static_cast<size_t>(frameW) * static_cast<size_t>(frameH);
+                    for (int y = y1 & ~1; y < y2; y += 2) {
+                        const uint8_t *yRow = yPlane + static_cast<size_t>(y) * frameW;
+                        const uint8_t *uvRow = uvPlane + static_cast<size_t>(y >> 1) * frameW;
+                        for (int x = x1 & ~1; x < x2; x += 2) {
+                            const int Y = yRow[x];
+                            const int U = uvRow[x];
+                            const int V = uvRow[x + 1];
+                            if (Y >= 105 && U <= 104 && V >= 116 && V <= 174) {
+                                yellowPtsScratch.emplace_back(x, y);
+                            }
+                        }
+                    }
+                } else {
+                    for (int y = y1; y < y2; y += 2) {
+                        const cv::Vec3b *row = slot.data.ptr<cv::Vec3b>(y);
+                        for (int x = x1; x < x2; x += 2) {
+                            const int B = row[x][0];
+                            const int G = row[x][1];
+                            const int R = row[x][2];
+                            if (R >= 150 && G >= 135 && B <= 115 && (R - B) >= 55 && (G - B) >= 45 && std::abs(R - G) <= 60) {
+                                yellowPtsScratch.emplace_back(x, y);
+                            }
+                        }
+                    }
+                }
+
+                if (static_cast<int>(yellowPtsScratch.size()) < minYellowBlocks) return false;
+
+                // Les points sont déjà triés par y croissant (parcours ligne par ligne) :
+                // 98e percentile en Y = pointe basse exacte du losange jaune (robuste contre 1 pixel isolé)
+                const size_t idx98 = (yellowPtsScratch.size() * 98) / 100;
+                const int botY = yellowPtsScratch[std::min(idx98, yellowPtsScratch.size() - 1)].second;
+
+                // Médiane horizontale des pixels dans les 12 px du bas (= le losange, indépendant de la longueur du pseudo)
+                diaXsScratch.clear();
+                for (const auto &pt : yellowPtsScratch) {
+                    if (pt.second >= botY - 12) {
+                        diaXsScratch.push_back(pt.first);
+                    }
+                }
+                if (diaXsScratch.empty()) {
+                    outAnchorX = rc.x + rc.width * 0.5;
+                } else {
+                    const size_t mid = diaXsScratch.size() / 2;
+                    std::nth_element(diaXsScratch.begin(), diaXsScratch.begin() + mid, diaXsScratch.end());
+                    outAnchorX = static_cast<double>(diaXsScratch[mid]);
+                }
+                outAnchorY = static_cast<double>(botY);
+                return true;
+            };
+
+            std::vector<DetectedTag> tagsAlliesRects;
+            std::vector<DetectedTag> tagsRects;
             tagsAlliesRects.reserve(objetsTag.size());
             tagsRects.reserve(objetsTag.size());
-            tagsEnnemis.reserve(objetsTag.size());
 
+            // Double seuil (hystérésis) + signature couleur jaune + recalage exact sur le losange
             for (auto obj : objetsTag) {
                 obj.rectangle = cv::Rect(
                     int(std::round(obj.rectangle.x * mapScaleX)) + roiRect.x,
@@ -3264,20 +3859,29 @@ private:
                 if (!isInsideRoi(tcx, tcy)) continue;
 
                 if (obj.type == KindObjet::TagEnnemi) {
-                    tagsRects.push_back(obj.rectangle);
-                    tagsEnnemis.push_back(obj);
+                    const bool isHeld = matchesHeldTag(heldEnemyTags, obj.rectangle);
+                    const float minConf = isHeld ? kConfTagMaintain : kConfNametag;
+                    double ax = tcx;
+                    double ay = obj.rectangle.y + obj.rectangle.height;
+                    if (obj.confiance >= minConf && refineEnemyTagAnchor(obj.rectangle, isHeld ? 2 : 4, ax, ay)) {
+                        tagsRects.push_back({obj.rectangle, ax, ay});
+                    }
                 } else if (obj.type == KindObjet::TagAllie) {
-                    tagsAlliesRects.push_back(obj.rectangle);
+                    const bool isHeld = matchesHeldTag(heldAllyTags, obj.rectangle);
+                    const float minConf = isHeld ? kConfAllyMaintain : kConfAllyAcquire;
+                    if (obj.confiance >= minConf) {
+                        tagsAlliesRects.push_back({obj.rectangle, tcx, double(obj.rectangle.y + obj.rectangle.height)});
+                    }
                 }
             }
 
             // Met à jour la persistance anti-clignotement (kTagHoldMs ms) pour des badges ALLY/ENEMY stables
-            auto updateHeld = [&](std::vector<HeldTag> &held, const std::vector<cv::Rect> &fresh) {
-                for (const auto &r : fresh) {
-                    const double rcx = r.x + r.width * 0.5;
-                    const double rcy = r.y + r.height * 0.5;
+            auto updateHeld = [&](std::vector<HeldTag> &held, const std::vector<DetectedTag> &fresh) {
+                for (const auto &f : fresh) {
+                    const double rcx = f.rect.x + f.rect.width * 0.5;
+                    const double rcy = f.rect.y + f.rect.height * 0.5;
                     HeldTag *best = nullptr;
-                    double bestD = 90.0;
+                    double bestD = 95.0;
                     for (auto &h : held) {
                         const double hcx = h.rect.x + h.rect.width * 0.5;
                         const double hcy = h.rect.y + h.rect.height * 0.5;
@@ -3288,10 +3892,12 @@ private:
                         }
                     }
                     if (best) {
-                        best->rect = r;
+                        best->rect = f.rect;
+                        best->anchorX = f.anchorX;
+                        best->anchorY = f.anchorY;
                         best->lastSeen = tEnd;
                     } else {
-                        held.push_back({r, tEnd});
+                        held.push_back({f.rect, f.anchorX, f.anchorY, tEnd});
                     }
                 }
                 held.erase(std::remove_if(held.begin(), held.end(), [&](const HeldTag &h) {
@@ -3302,53 +3908,10 @@ private:
             updateHeld(heldEnemyTags, tagsRects);
             updateHeld(heldAllyTags, tagsAlliesRects);
 
-            std::vector<cv::Rect> displayEnemyTags;
-            displayEnemyTags.reserve(heldEnemyTags.size());
-            for (const auto &h : heldEnemyTags) displayEnemyTags.push_back(h.rect);
-
-            std::vector<cv::Rect> displayAllyTags;
-            displayAllyTags.reserve(heldAllyTags.size());
-            for (const auto &h : heldAllyTags) displayAllyTags.push_back(h.rect);
-
-            // Association visuelle corps <-> tags (rouge = ennemi, bleu = allié)
-            std::vector<cv::Rect> corpsEnnemis;
-            std::vector<cv::Rect> corpsAllies;
-            corpsEnnemis.reserve(displayEnemyTags.size());
-            corpsAllies.reserve(displayAllyTags.size());
-
-            auto findAssociatedBody = [&](const cv::Rect &tagRect) -> const cv::Rect * {
-                const double tCx = tagRect.x + tagRect.width * 0.5;
-                const double tY2 = tagRect.y + tagRect.height;
-                const cv::Rect *bestBody = nullptr;
-                double bestD = 1e18;
-                for (const auto &p : personnes) {
-                    const double pCx = p.x + p.width * 0.5;
-                    const double pY1 = p.y;
-                    if (pY1 >= tY2 - 20.0 && std::abs(pCx - tCx) < kAssocMaxDx) {
-                        const double d = std::abs(pCx - tCx) + std::abs(pY1 - tY2);
-                        if (d < bestD && d < kAssocMaxDy) {
-                            bestD = d;
-                            bestBody = &p;
-                        }
-                    }
-                }
-                return bestBody;
-            };
-
-            for (const auto &t : displayEnemyTags) {
-                if (const cv::Rect *bestBody = findAssociatedBody(t)) {
-                    corpsEnnemis.push_back(*bestBody);
-                }
-            }
-            for (const auto &a : displayAllyTags) {
-                if (const cv::Rect *bestBody = findAssociatedBody(a)) {
-                    corpsAllies.push_back(*bestBody);
-                }
-            }
-
-            // Sélection directe du tag ENEMY le plus proche du centre du curseur (dans la zone ROI Carré/Rond)
+            // 2) Sélection directe du tag ENEMY le plus proche du curseur (ancré sur la pointe exacte du losange jaune)
             bool found = false;
             double bestDist2 = 1e18;
+            int64_t bestAgeMs = 0;
             Cible bestCible{0.0, 0.0, false};
             std::vector<Cible> cibles;
 
@@ -3358,15 +3921,16 @@ private:
                 const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.lastSeen).count();
                 if (ageMs > kTrackHoldMs) continue;
 
-                const double tx = h.rect.x + h.rect.width * 0.5 + offsetXPx;
-                const double ty = h.rect.y + h.rect.height + offsetYPx;
-                if (!isInsideRoi(h.rect.x + h.rect.width * 0.5, h.rect.y + h.rect.height * 0.5)) continue;
+                const double tx = h.anchorX + offsetXPx;
+                const double ty = h.anchorY + offsetYPx;
+                if (!isInsideRoi(h.anchorX, h.anchorY)) continue;
 
                 const double dx = tx - cx0;
                 const double dy = ty - cy0;
                 const double d2 = dx * dx + dy * dy;
                 if (d2 < bestDist2) {
                     bestDist2 = d2;
+                    bestAgeMs = ageMs;
                     bestCible = {tx, ty, true};
                     found = true;
                 }
@@ -3375,7 +3939,7 @@ private:
                 cibles.push_back(bestCible);
             }
 
-            // Calcul côté C++ : erreur pixels -> prédiction vitesse -> commande stick (-100..100) avec deadzone + min stick
+            // 3) Contrôleur vectoriel PD (freinage dérivé + hystérésis stop = zéro cercles à l'acquisition)
             double rx = 0.0;
             double ry = 0.0;
             double errDx = 0.0;
@@ -3386,73 +3950,162 @@ private:
 
             const double gainMult = trackingGain_.load();
             const double effGainScale = std::min(kGainScalePx, roiRad);
-            auto axisToStick = [gainMult, effGainScale](double errPx) -> double {
-                const double a = std::abs(errPx);
-                if (a <= kAimDeadzonePx) return 0.0;
-                const double norm = std::clamp((a - kAimDeadzonePx) / std::max(1.0, effGainScale - kAimDeadzonePx), 0.0, 1.0);
-                const double mag = (kMinStick + (kMaxStick - kMinStick) * std::pow(norm, kStickGamma)) * gainMult;
-                return titan::clampStick((errPx >= 0.0 ? 1.0 : -1.0) * mag);
-            };
 
             if (found && trackingActif_.load()) {
                 const auto nowFf = std::chrono::steady_clock::now();
-                if (hasPrevCible) {
-                    const double dtFf = std::chrono::duration<double>(nowFf - prevCibleTime).count();
-                    if (dtFf > 1e-4) {
-                        double rawVx = (bestCible.x - prevCibleX) / dtFf;
-                        double rawVy = (bestCible.y - prevCibleY) / dtFf;
-                        if (std::abs(rawVx) < kVelDeadzone) rawVx = 0.0;
-                        if (std::abs(rawVy) < kVelDeadzone) rawVy = 0.0;
-                        rawVx = std::clamp(rawVx, -kVelMaxPxS, kVelMaxPxS);
-                        rawVy = std::clamp(rawVy, -kVelMaxPxS, kVelMaxPxS);
-                        vx = kVelLissage * vx + (1.0 - kVelLissage) * rawVx;
-                        vy = kVelLissage * vy + (1.0 - kVelLissage) * rawVy;
+                // Mesure la vitesse de rapprochement (dErr/dt) sur les détections fraîches uniquement
+                if (bestAgeMs == 0) {
+                    if (hasPrevCible) {
+                        const double jumpDist = std::hypot(bestCible.x - prevCibleX, bestCible.y - prevCibleY);
+                        const double dtFf = std::chrono::duration<double>(nowFf - prevCibleTime).count();
+                        if (jumpDist > kTargetJumpPx || dtFf > 0.12) {
+                            dErrX = 0.0;
+                            dErrY = 0.0;
+                            randBlend = 0.0;
+                            inDeadzone = false;
+                        } else if (dtFf > 1e-4) {
+                            double rawDx = (bestCible.x - prevCibleX) / dtFf;
+                            double rawDy = (bestCible.y - prevCibleY) / dtFf;
+                            if (std::abs(rawDx) < kVelDeadzone) rawDx = 0.0;
+                            if (std::abs(rawDy) < kVelDeadzone) rawDy = 0.0;
+                            rawDx = std::clamp(rawDx, -kVelMaxPxS, kVelMaxPxS);
+                            rawDy = std::clamp(rawDy, -kVelMaxPxS, kVelMaxPxS);
+                            dErrX = kVelLissage * dErrX + (1.0 - kVelLissage) * rawDx;
+                            dErrY = kVelLissage * dErrY + (1.0 - kVelLissage) * rawDy;
+                        }
                     }
+                    prevCibleX = bestCible.x;
+                    prevCibleY = bestCible.y;
+                    prevCibleTime = nowFf;
+                    hasPrevCible = true;
                 }
-                prevCibleX = bestCible.x;
-                prevCibleY = bestCible.y;
-                prevCibleTime = nowFf;
-                hasPrevCible = true;
 
-                predX = bestCible.x + vx * kDeltaT;
-                predY = bestCible.y + vy * kDeltaT;
+                const double baseTargetX = bestCible.x;
+                const double baseTargetY = bestCible.y;
+                predX = baseTargetX;
+                predY = baseTargetY;
+
+                // Option 1 + Option 2 : l'oscillation démarre une fois verrouillé, dans la zone choisie
                 if (randomAimEnabled_.load()) {
-                    const double dtRand = std::chrono::duration<double>(nowFf - lastRandTime).count();
+                    const double dtRand = std::clamp(std::chrono::duration<double>(nowFf - lastRandTime).count(), 0.001, 0.1);
                     lastRandTime = nowFf;
-                    randOsc.step(dtRand, static_cast<double>(std::clamp(randomAimRadiusPx_.load(), 4, 60)));
-                    predX += randOsc.curX;
-                    predY += randOsc.curY;
+                    double cdx = 0.0, cdy = 0.0, rxZ = 0.0, ryZ = 0.0;
+                    computeRandomZoneGeom(randomAimMode_.load(),
+                                          static_cast<double>(randomAimRadiusPx_.load()),
+                                          offsetXPx,
+                                          offsetYPx,
+                                          randomOffsetXPx_.load(),
+                                          randomOffsetYPx_.load(),
+                                          cdx, cdy, rxZ, ryZ);
+                    const double baseDist = std::hypot(baseTargetX - cx0, baseTargetY - cy0);
+                    const double lockDist = std::max(32.0, std::max(rxZ, ryZ) * 1.6);
+                    if (baseDist <= lockDist) {
+                        randBlend = std::min(1.0, randBlend + dtRand / 0.18);
+                        randOsc.stepEllipse(dtRand, rxZ, ryZ);
+                    } else {
+                        randBlend = std::max(0.0, randBlend - dtRand / 0.12);
+                    }
+                    predX += (cdx + randOsc.curX) * randBlend;
+                    predY += (cdy + randOsc.curY) * randBlend;
                 } else {
                     randOsc.reset();
+                    randBlend = 0.0;
                     lastRandTime = nowFf;
                 }
                 hasPred = true;
 
                 errDx = predX - cx0;
                 errDy = predY - cy0;
-                rx = axisToStick(errDx);
-                ry = axisToStick(errDy);
+                const double rawDist = std::hypot(errDx, errDy);
+
+                // Hystérésis Schmitt : stop net sous 4 px, ne ré-engage qu'au-delà de 6.5 px (élimine les micro-cercles)
+                if (inDeadzone) {
+                    if (rawDist > kStartDeadzonePx) inDeadzone = false;
+                } else {
+                    if (rawDist <= kStopDeadzonePx) inDeadzone = true;
+                }
+
+                if (!inDeadzone) {
+                    // PD asymétrique :
+                    // - Rapprochement (err * dErr < 0) : freinage PD pur -> zéro dépassement / zéro cercles
+                    // - Fuite / strafe proche (err * dErr > 0) : boost de poursuite si activé
+                    const bool useChaseBoost = chaseBoostEnabled_.load();
+                    double effErrX = errDx;
+                    double effErrY = errDy;
+                    if (errDx * dErrX < 0.0) {
+                        const double brake = std::clamp(dErrX * kBrakeSec, -std::abs(errDx), std::abs(errDx));
+                        effErrX += brake;
+                    } else if (useChaseBoost && errDx * dErrX > 0.0 && rawDist > 10.0) {
+                        const double lead = std::clamp(dErrX * kChaseLeadSec, -kChaseMaxLeadPx, kChaseMaxLeadPx);
+                        effErrX += lead;
+                    }
+                    if (errDy * dErrY < 0.0) {
+                        const double brake = std::clamp(dErrY * kBrakeSec, -std::abs(errDy), std::abs(errDy));
+                        effErrY += brake;
+                    } else if (useChaseBoost && errDy * dErrY > 0.0 && rawDist > 10.0) {
+                        const double lead = std::clamp(dErrY * kChaseLeadSec, -kChaseMaxLeadPx, kChaseMaxLeadPx);
+                        effErrY += lead;
+                    }
+
+                    const double effDist = std::hypot(effErrX, effErrY);
+                    if (effDist > 1.5) {
+                        const double activeDist = std::max(0.0, effDist - kStopDeadzonePx * 0.5);
+                        const double ramp = std::clamp(activeDist / kSoftRampPx, 0.0, 1.0);
+                        const double norm = std::clamp(activeDist / std::max(1.0, effGainScale - kStopDeadzonePx), 0.0, 1.0);
+                        const double maxCap = useChaseBoost ? kHardMaxStick : kNomMaxStick;
+                        const double dynCap = std::clamp(kNomMaxStick * std::max(0.80, gainMult), 50.0, maxCap);
+                        const double mag = std::min(dynCap,
+                                                    (kStickDeadzoneComp * ramp) +
+                                                        (kNomMaxStick - kStickDeadzoneComp) * std::pow(norm, kStickGamma) * gainMult);
+                        rx = titan::clampStick((effErrX / effDist) * mag);
+                        ry = titan::clampStick((effErrY / effDist) * mag);
+                    }
+                }
             } else {
                 hasPrevCible = false;
-                vx = 0.0;
-                vy = 0.0;
+                dErrX = 0.0;
+                dErrY = 0.0;
+                inDeadzone = false;
                 randOsc.reset();
+                randBlend = 0.0;
                 lastRandTime = std::chrono::steady_clock::now();
             }
 
             if (found && trackingActif_.load()) {
                 smoothRx = kSmoothStick * smoothRx + (1.0 - kSmoothStick) * rx;
                 smoothRy = kSmoothStick * smoothRy + (1.0 - kSmoothStick) * ry;
+                wasLocked = true;
             } else {
                 // Arrêt net dès qu'aucun tag ennemi n'est verrouillé (pas de traîne)
                 smoothRx = 0.0;
                 smoothRy = 0.0;
+                wasLocked = false;
+            }
+
+            // Anti-recul visuel (analyse de la montée verticale & dérive horizontale du réticule sur le plan Y 640x360)
+            double recoilRx = 0.0;
+            double recoilRy = 0.0;
+            if (antiRecoilEnabled_.load()) {
+                const auto nowRec = std::chrono::steady_clock::now();
+                const double dtRec = std::chrono::duration<double>(nowRec - lastRecoilTime).count();
+                lastRecoilTime = nowRec;
+                if (slot.isNv12 && !roiActif_ && !fullNv12Small.empty()) {
+                    const int smallW = fullNv12Small.cols;
+                    const int smallH = (fullNv12Small.rows * 2) / 3;
+                    const cv::Mat ySmall(smallH, smallW, CV_8UC1, fullNv12Small.data);
+                    std::tie(recoilRx, recoilRy) = antiRecoil.update(ySmall, true, dtRec, antiRecoilStrength_.load());
+                } else {
+                    std::tie(recoilRx, recoilRy) = antiRecoil.update(frameInfer, false, dtRec, antiRecoilStrength_.load());
+                }
+            } else {
+                antiRecoil.reset();
+                lastRecoilTime = std::chrono::steady_clock::now();
             }
 
             const auto [testActive, testRemSec] = getTestRotate();
             int written = 0;
-            double sentRx = smoothRx;
-            double sentRy = smoothRy;
+            double sentRx = titan::clampStick(smoothRx + recoilRx);
+            double sentRy = titan::clampStick(smoothRy + recoilRy);
             if (testActive) {
                 sentRx = kTestRotateStick;
                 sentRy = 0.0;
@@ -3469,6 +4122,101 @@ private:
             } else {
                 // Toujours cv_flag=1.0 pour garantir la remise à zéro (0.0, 0.0) même avec input_test.gpc
                 written = t2.send({1.0, sentRx, sentRy});
+            }
+
+            // 4) APRÈS envoi Titan Two : body.vam uniquement si l'overlay visuel est actif (1 frame sur 2)
+            std::vector<cv::Rect> personnes;
+            std::vector<cv::Rect> displayEnemyTags;
+            std::vector<cv::Rect> displayAllyTags;
+            std::vector<cv::Rect> corpsEnnemis;
+            std::vector<cv::Rect> corpsAllies;
+
+            if (showOverlays_.load()) {
+                bool needGeneric = false;
+                bool needEnemies = false;
+                bool needAllies = false;
+                {
+                    std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                    needGeneric = aimOverlayCfg_.showGenericBody;
+                    needEnemies = aimOverlayCfg_.showEnemies;
+                    needAllies  = aimOverlayCfg_.showAllies;
+                }
+
+                if (needEnemies) {
+                    displayEnemyTags.reserve(heldEnemyTags.size());
+                    for (const auto &h : heldEnemyTags) displayEnemyTags.push_back(h.rect);
+                }
+                if (needAllies) {
+                    displayAllyTags.reserve(heldAllyTags.size());
+                    for (const auto &h : heldAllyTags) displayAllyTags.push_back(h.rect);
+                }
+
+                const bool needBodyModel = needGeneric || !displayEnemyTags.empty() || !displayAllyTags.empty();
+                if (needBodyModel) {
+                    if ((bodyFrameCounter++ % 2) == 0) {
+                        std::vector<cv::Rect> freshPersonnes;
+#ifdef HAVE_ONNXRUNTIME
+                        const auto objsB = yoloBody->detecteBlob(blobPtr, blobElems,
+                                                                 frameInfer.cols, frameInfer.rows, echelle, padX, padY);
+#else
+                        const auto objsB = yoloBody->detecte(frameInfer);
+#endif
+                        freshPersonnes.reserve(objsB.size());
+                        for (const auto &o : objsB) {
+                            if (o.type == KindObjet::Personne) {
+                                cv::Rect r(
+                                    int(std::round(o.rectangle.x * mapScaleX)) + roiRect.x,
+                                    int(std::round(o.rectangle.y * mapScaleY)) + roiRect.y,
+                                    int(std::round(o.rectangle.width * mapScaleX)),
+                                    int(std::round(o.rectangle.height * mapScaleY))
+                                );
+                                if (isInsideRoi(r.x + r.width * 0.5, r.y + r.height * 0.5)) {
+                                    freshPersonnes.push_back(r);
+                                }
+                            }
+                        }
+                        cachedPersonnes = std::move(freshPersonnes);
+                    }
+                    personnes = cachedPersonnes;
+                } else {
+                    cachedPersonnes.clear();
+                }
+
+                // Association visuelle corps <-> tags (rouge = ennemi, bleu = allié)
+                corpsEnnemis.reserve(displayEnemyTags.size());
+                corpsAllies.reserve(displayAllyTags.size());
+
+                auto findAssociatedBody = [&](const cv::Rect &tagRect) -> const cv::Rect * {
+                    const double tCx = tagRect.x + tagRect.width * 0.5;
+                    const double tY2 = tagRect.y + tagRect.height;
+                    const cv::Rect *bestBody = nullptr;
+                    double bestD = 1e18;
+                    for (const auto &p : personnes) {
+                        const double pCx = p.x + p.width * 0.5;
+                        const double pY1 = p.y;
+                        if (pY1 >= tY2 - 20.0 && std::abs(pCx - tCx) < kAssocMaxDx) {
+                            const double d = std::abs(pCx - tCx) + std::abs(pY1 - tY2);
+                            if (d < bestD && d < kAssocMaxDy) {
+                                bestD = d;
+                                bestBody = &p;
+                            }
+                        }
+                    }
+                    return bestBody;
+                };
+
+                for (const auto &t : displayEnemyTags) {
+                    if (const cv::Rect *bestBody = findAssociatedBody(t)) {
+                        corpsEnnemis.push_back(*bestBody);
+                    }
+                }
+                for (const auto &a : displayAllyTags) {
+                    if (const cv::Rect *bestBody = findAssociatedBody(a)) {
+                        corpsAllies.push_back(*bestBody);
+                    }
+                }
+            } else {
+                cachedPersonnes.clear();
             }
 
             ++yoloCount;
@@ -3551,6 +4299,12 @@ private:
     QSlider *offsetYSlider_ = nullptr;
     QLabel *offsetXValLbl_ = nullptr;
     QLabel *offsetYValLbl_ = nullptr;
+    QSlider *randOffXSlider_ = nullptr;
+    QSlider *randOffYSlider_ = nullptr;
+    QLabel *randOffXValLbl_ = nullptr;
+    QLabel *randOffYValLbl_ = nullptr;
+    QSlider *gainSlider_ = nullptr;
+    QLabel *gainValLbl_ = nullptr;
     QPushButton *testPreviewBtn_ = nullptr;
     QComboBox *captureCombo_ = nullptr;
     QComboBox *gameCombo_ = nullptr;
@@ -3623,10 +4377,16 @@ private:
     std::atomic<bool> roiActif_{false}; // FULL par défaut : échelle 1:1 avec l'entraînement de best.onnx (Z pour ROI 640)
     std::atomic<bool> trackingActif_{true}; // Tracking tag ENEMY -> Titan Two (touche G pour ON/OFF)
     std::atomic<double> trackingGain_{1.0}; // Multiplicateur vitesse en direct (Flèche Haut/Bas ou +/-)
+    std::atomic<bool> chaseBoostEnabled_{true}; // Boost de poursuite + plafond 100 % sur cibles proches rapides
+    std::atomic<bool> antiRecoilEnabled_{false}; // Anti-recul automatique par corrélation de phase visuelle
+    std::atomic<double> antiRecoilStrength_{1.0}; // Multiplicateur force anti-recul (0.20x..2.00x)
     std::atomic<double> tagOffsetXPx_{kTagAimOffsetXPx}; // Décalage horizontal par rapport au centre du tag en pixels
     std::atomic<double> tagOffsetYPx_{kTagAimOffsetPx}; // Décalage sous le bas du tag en pixels (Flèche Gauche/Droite)
-    std::atomic<bool> randomAimEnabled_{false};         // Mode tir aléatoire (oscillation fluide dans un rond)
-    std::atomic<int> randomAimRadiusPx_{kDefaultRandRadPx}; // Rayon du rond aléatoire en pixels (4..60 px)
+    std::atomic<bool> randomAimEnabled_{false};             // Mode tir aléatoire (oscillation fluide dans une zone)
+    std::atomic<int> randomAimMode_{0};                     // 0=Rond centré, 1=Ovale vertical (tête->torse), 2=Zone libre
+    std::atomic<int> randomAimRadiusPx_{kDefaultRandRadPx}; // Rayon de la zone aléatoire en pixels (4..60 px)
+    std::atomic<double> randomOffsetXPx_{0.0};              // Position X indépendante (mode Zone libre)
+    std::atomic<double> randomOffsetYPx_{42.0};             // Position Y indépendante (mode Zone libre)
     std::atomic<bool> bodyAsync_{false}; // SEQ par défaut : évite la sérialisation Stream 0 entre 2 threads CUDA
     std::atomic<int64_t> testRotateUntilMs_{0}; // Fin du test rotation droite touche T (steady_clock ms)
 
