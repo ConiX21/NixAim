@@ -322,6 +322,7 @@ public:
     void renderAndPresent(const std::vector<D3DLineVertex> &lines,
                           const std::vector<D3DOverlayLabel> &labels,
                           bool drawHud,
+                          int hudPosition,
                           bool vsync) {
         if (!ctx_ || !rtv_ || !swapChain_) return;
 
@@ -424,13 +425,52 @@ public:
             }
         }
 
-        // 3) Barre HUD semi-transparente en bas de la fenêtre (0 fenêtre enfant -> Direct Flip actif !)
+        // 3) Overlay Affichage positionnable (FPS / vitesse cam) dans la zone vidéo (0 fenêtre enfant -> Direct Flip actif !)
         if (drawHud && srvHud_ && hudW_ > 0 && hudH_ > 0) {
+            const float baseX = (vidW_ > 0 && vidH_ > 0) ? vp.TopLeftX : 0.0f;
+            const float baseY = (vidW_ > 0 && vidH_ > 0) ? vp.TopLeftY : 0.0f;
+            const float baseW = (vidW_ > 0 && vidH_ > 0) ? vp.Width    : static_cast<float>(fbW_);
+            const float baseH = (vidW_ > 0 && vidH_ > 0) ? vp.Height   : static_cast<float>(fbH_);
+            const float margin = 12.0f;
+            const float hw = std::min(static_cast<float>(hudW_), std::max(1.0f, baseW - margin * 2.0f));
+            const float hh = std::min(static_cast<float>(hudH_), std::max(1.0f, baseH - margin * 2.0f));
+
+            float hx = baseX + margin;
+            float hy = baseY + margin;
+            switch (hudPosition) {
+            case 0: // Haut-Gauche
+                hx = baseX + margin;
+                hy = baseY + margin;
+                break;
+            case 1: // Haut-Centre
+                hx = baseX + (baseW - hw) * 0.5f;
+                hy = baseY + margin;
+                break;
+            case 2: // Haut-Droite
+                hx = baseX + baseW - hw - margin;
+                hy = baseY + margin;
+                break;
+            case 3: // Bas-Gauche
+                hx = baseX + margin;
+                hy = baseY + baseH - hh - margin;
+                break;
+            case 4: // Bas-Centre
+                hx = baseX + (baseW - hw) * 0.5f;
+                hy = baseY + baseH - hh - margin;
+                break;
+            case 5: // Bas-Droite
+                hx = baseX + baseW - hw - margin;
+                hy = baseY + baseH - hh - margin;
+                break;
+            default:
+                break;
+            }
+
             D3D11_VIEWPORT hudVp{};
-            hudVp.TopLeftX = 0.0f;
-            hudVp.TopLeftY = static_cast<float>(std::max(0, fbH_ - hudH_));
-            hudVp.Width = static_cast<float>(fbW_);
-            hudVp.Height = static_cast<float>(std::min(fbH_, hudH_));
+            hudVp.TopLeftX = std::max(0.0f, hx);
+            hudVp.TopLeftY = std::max(0.0f, hy);
+            hudVp.Width = hw;
+            hudVp.Height = hh;
             hudVp.MinDepth = 0.0f;
             hudVp.MaxDepth = 1.0f;
             ctx_->RSSetViewports(1, &hudVp);

@@ -112,7 +112,7 @@ public:
             }
             api.ReleaseTensorRTProviderOptions(trtV2);
         } catch (const Ort::Exception &e) {
-            std::cerr << "[YOLO] TensorRT indisponible (" << e.what() << "), essai CUDA.\n";
+            std::cerr << "[IA] TensorRT indisponible (" << e.what() << "), essai CUDA.\n";
         }
 
         try {
@@ -122,7 +122,7 @@ public:
             opts.AppendExecutionProvider_CUDA(cudaOpts);
             provider_ = hasTrt ? "TRT-FP16" : "CUDA";
         } catch (const Ort::Exception &e) {
-            std::cerr << "[YOLO] CUDA indisponible (" << e.what() << "), bascule sur CPU.\n";
+            std::cerr << "[IA] CUDA indisponible (" << e.what() << "), bascule sur CPU.\n";
             provider_ = hasTrt ? "TRT-FP16" : "CPU";
         }
 
@@ -184,7 +184,7 @@ public:
             useIoBinding_ = false;
         }
 
-        std::cerr << "[YOLO] Charge " << nomModele_ << " via ONNX Runtime (" << provider_
+        std::cerr << "[IA] Charge " << nomModele_ << " via ONNX Runtime (" << provider_
                   << (useIoBinding_ ? ", IoBinding" : "") << ")\n";
 #else
         reseau_ = cv::dnn::readNetFromONNX(modele);
@@ -306,7 +306,7 @@ private:
                                    int padY) {
         if (!shapeLogged_) {
             shapeLogged_ = true;
-            std::cerr << "[YOLO] " << nomModele_ << " (" << provider_ << ") output shape: [";
+            std::cerr << "[IA] " << nomModele_ << " (" << provider_ << ") output shape: [";
             for (size_t d = 0; d < outShape.size(); ++d) {
                 if (d > 0) std::cerr << ", ";
                 std::cerr << outShape[d];

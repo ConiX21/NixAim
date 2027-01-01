@@ -22,11 +22,64 @@
 #include <string>
 #include <vector>
 
+struct CaptureDeviceInfo {
+    int mfIndex = -1;
+    std::string name;
+};
+
 // Capture Windows Media Foundation ASYNCHRONE (IMFSourceReaderCallback) :
 // Pipeline USB continu à 120.0 FPS constants sur Elgato 4K S (identique à OBS / Elgato Studio).
 class ElgatoMfCapture {
 public:
     using FrameCallback = std::function<void(const uint8_t *data, size_t sizeBytes, int w, int h, int stride, bool isNv12, const GUID &subtype)>;
+
+    // Liste uniquement les périphériques compatibles (produits Elgato actuellement connectés)
+    static std::vector<CaptureDeviceInfo> listCompatibleDevices() {
+        std::vector<CaptureDeviceInfo> result;
+        HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool didCom = SUCCEEDED(hrCom);
+        if (FAILED(hrCom) && hrCom != RPC_E_CHANGED_MODE) return result;
+
+        const bool didMf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
+        if (!didMf) {
+            if (didCom) CoUninitialize();
+            return result;
+        }
+
+        IMFAttributes *enumAttrs = nullptr;
+        if (SUCCEEDED(MFCreateAttributes(&enumAttrs, 1)) && enumAttrs) {
+            if (SUCCEEDED(enumAttrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                                             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID))) {
+                IMFActivate **devices = nullptr;
+                UINT32 count = 0;
+                if (SUCCEEDED(MFEnumDeviceSources(enumAttrs, &devices, &count)) && devices) {
+                    for (UINT32 i = 0; i < count; ++i) {
+                        WCHAR *name = nullptr;
+                        UINT32 len = 0;
+                        if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len)) && name) {
+                            const std::string utf8 = wideToUtf8(name);
+                            CoTaskMemFree(name);
+                            std::string lower = utf8;
+                            std::transform(lower.begin(), lower.end(), lower.begin(),
+                                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                            if (lower.find("elgato") != std::string::npos) {
+                                result.push_back({static_cast<int>(i), utf8});
+                            }
+                        }
+                        devices[i]->Release();
+                    }
+                    CoTaskMemFree(devices);
+                }
+            }
+            enumAttrs->Release();
+        }
+
+        MFShutdown();
+        if (didCom) CoUninitialize();
+        return result;
+    }
+
+    const std::string &activeDeviceName() const { return activeDeviceName_; }
 
     ElgatoMfCapture() = default;
     ~ElgatoMfCapture() { close(); }
@@ -71,11 +124,16 @@ public:
             return false;
         }
 
+        activeDeviceName_.clear();
         for (UINT32 i = 0; i < count; ++i) {
             WCHAR *name = nullptr;
             UINT32 len = 0;
             if (SUCCEEDED(devices[i]->GetAllocatedString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name, &len)) && name) {
-                std::cerr << "[MF] Camera #" << i << ": " << wideToUtf8(name) << "\n";
+                const std::string utf8 = wideToUtf8(name);
+                if (static_cast<int>(i) == camIndex) {
+                    activeDeviceName_ = utf8;
+                }
+                std::cerr << "[MF] Camera #" << i << ": " << utf8 << "\n";
                 CoTaskMemFree(name);
             }
         }
@@ -345,6 +403,7 @@ private:
         return out;
     }
 
+    std::string activeDeviceName_;
     bool comInit_ = false;
     bool mfInit_ = false;
     std::atomic<bool> running_{false};
