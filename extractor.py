@@ -2,10 +2,10 @@ import cv2
 from pathlib import Path
 
 # ─── Config ───
-VIDEO_PATH = r"C:\projects\Robot IA Vision\captures\videos\Training2.mp4"
+VIDEO_PATH = r"C:\projects\Robot IA Vision\captures\videos\Bugs_false_positif_2.mp4"
 OUT_DIR = Path(r"C:\projects\Robot IA Vision\captures\images")
-MAP_NAME = "mw4_enemy"     # préfixe DIFFÉRENT pour ne pas écraser les anciennes
-STEP = 50
+MAP_NAME = "mw4_false_positif_2"     # préfixe DIFFÉRENT pour ne pas écraser les anciennes
+STEP = 2
 TARGET_SIZE = (1280, 720)
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)

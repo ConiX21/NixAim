@@ -3,6 +3,8 @@
 fix32 cv_flag = 0.0;
 fix32 aim_x   = 0.0;
 fix32 aim_y   = 0.0;
+fix32 recul_y = 0.0; // % de stick envoye par VectorAim pour l'arme active
+fix32 out_y   = 0.0;
 
 main {
     if (gcv_ready()) {
@@ -10,9 +12,11 @@ main {
         if (cv_flag == 1.0) {
             gcv_read(4, &aim_x);
             gcv_read(8, &aim_y);
+            gcv_read(12, &recul_y);
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
+            recul_y = 0.0;
         }
     }
 
@@ -21,8 +25,14 @@ main {
         if (aim_x != 0.0) {
             set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + aim_x, -100.0, 100.0));
         }
-        if (aim_y != 0.0) {
-            set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + aim_y, -100.0, 100.0));
+
+        out_y = aim_y;
+        // R2 / RT (BUTTON_5) : compensation du recul
+        if (get_actual(BUTTON_5) > 0.0) {
+            out_y = out_y + recul_y;
+        }
+        if (out_y != 0.0) {
+            set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + out_y, -100.0, 100.0));
         }
     }
 }

@@ -2,15 +2,21 @@
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QElapsedTimer>
 #include <QFont>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QFile>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
@@ -21,6 +27,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QShowEvent>
 #include <QSlider>
 #include <QStackedWidget>
@@ -56,6 +63,8 @@
 #ifdef _WIN32
 #include "d3d11_renderer.hpp"
 #include "elgato_mf.hpp"
+#include "recoil_recorder.hpp"
+#include "stick_calibrator.hpp"
 #include <mmsystem.h>
 #endif
 
@@ -162,6 +171,7 @@ struct FrameSlot {
     int height = 0;
     bool isNv12 = false;
     uint64_t seq = 0;
+    std::chrono::steady_clock::time_point stamp{}; // heure de capture
 };
 
 constexpr int kModelSize       = 640; // ROI centrale 640x640 (zéro resize)
@@ -1819,6 +1829,132 @@ public:
             logMessage(QString("[Aim] Force anti-recul : %1x").arg(antiRecoilStrength_.load(), 0, 'f', 2));
         });
 
+        // Enregistrement manuel du recul (mesure brute)
+        // Arme active : liste des armes déjà réglées, ou nom libre pour en ajouter une
+        auto *weaponCombo = new QComboBox(aimSec);
+        weaponCombo->setEditable(true);
+        weaponCombo->setInsertPolicy(QComboBox::NoInsert);
+        weaponCombo->setFocusPolicy(Qt::ClickFocus);
+        auto *weaponEdit = weaponCombo->lineEdit();
+        weaponEdit->setPlaceholderText("Nom de l'arme");
+        aimLay->addWidget(weaponCombo);
+
+        auto *recoilPctSpin = new QDoubleSpinBox(aimSec);
+        recoilPctSpin->setRange(0.0, 60.0);
+        recoilPctSpin->setSingleStep(1.0);
+        recoilPctSpin->setDecimals(1);
+        recoilPctSpin->setPrefix("Recul de l'arme : ");
+        recoilPctSpin->setSuffix(" % (0 = off)");
+        recoilPctSpin->setKeyboardTracking(false);
+        recoilPctSpin->setFocusPolicy(Qt::ClickFocus);
+        aimLay->addWidget(recoilPctSpin);
+
+        const auto weaponKey = [](const QString &name) {
+            return name.trimmed().replace('/', '_').replace('\\', '_');
+        };
+        {
+            weaponCombo->addItems(readWeapons().keys());
+            QSettings st(settingsFilePath(), QSettings::IniFormat);
+            const QString last = st.value("recul_arme_active").toString();
+            weaponCombo->setCurrentText(last);
+            const double v = readWeapons().value(last).toObject().value("recul_y").toDouble(0.0);
+            recoilPctSpin->setValue(v);
+            recoilPct_.store(recoilPctSpin->value());
+        }
+        // Choix d'une arme : on recharge sa valeur (une arme inconnue démarre à 0)
+        QObject::connect(weaponCombo, &QComboBox::currentTextChanged, this,
+                         [this, recoilPctSpin, weaponKey](const QString &name) {
+            const QString key = weaponKey(name);
+            QSettings st(settingsFilePath(), QSettings::IniFormat);
+            const double v = readWeapons().value(key).toObject().value("recul_y").toDouble(0.0);
+            const QSignalBlocker block(recoilPctSpin);
+            recoilPctSpin->setValue(v);
+            recoilPct_.store(recoilPctSpin->value());
+            st.setValue("recul_arme_active", key);
+        });
+        QObject::connect(recoilPctSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this,
+                         [this, weaponCombo, weaponKey](double v) {
+            recoilPct_.store(v);
+            const QString key = weaponKey(weaponCombo->currentText());
+            if (key.isEmpty()) return;
+            QSettings st(settingsFilePath(), QSettings::IniFormat);
+            writeWeapon(key, v);
+            st.setValue("recul_arme_active", key);
+            if (weaponCombo->findText(key) < 0) {
+                const QSignalBlocker block(weaponCombo);
+                weaponCombo->addItem(key);
+            }
+            logMessage(QString("[Recul] %1 : %2 %").arg(key).arg(v, 0, 'f', 1));
+        });
+        auto *recordBtn = new QPushButton("Enregistrer le recul", aimSec);
+        recordBtn->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(recordBtn);
+        QObject::connect(weaponEdit, &QLineEdit::returnPressed, weaponEdit, [weaponEdit]() { weaponEdit->clearFocus(); });
+        QObject::connect(recordBtn, &QPushButton::clicked, this, [this, weaponCombo, weaponEdit, recordBtn, recoilPctSpin, weaponKey]() {
+            weaponEdit->clearFocus();
+            if (recoilRecorder_.active()) {
+                const RecoilRecorder::Result r = recoilRecorder_.stop();
+                recordBtn->setText("Enregistrer le recul");
+                weaponCombo->setEnabled(true);
+                if (r.speed <= 0.0) {
+                    logMessage(QString("[Recul] %1 chargeur(s), %2 concordant(s) : il en faut 2. Valeur inchangee, recommencez.")
+                                   .arg(r.takes).arg(r.used));
+                    return;
+                }
+                const double pct = RecoilRecorder::stickFor(readCalibration(), r.speed);
+                if (pct < 0.0) {
+                    logMessage(QString("[Recul] %1 px/s : hors calibration (faites 'Calibrer le stick'). Valeur inchangee.")
+                                   .arg(r.speed, 0, 'f', 0));
+                    return;
+                }
+                logMessage(QString("[Recul] %1 : %2 px/s sur %3 chargeur(s) -> %4 %")
+                               .arg(weaponKey(weaponCombo->currentText())).arg(r.speed, 0, 'f', 0).arg(r.used).arg(pct, 0, 'f', 1));
+                recoilPctSpin->setValue(pct); // enregistre dans armes.json et envoie au Titan Two
+                return;
+            }
+            if (stickCalibrator_.active()) {
+                logMessage("[Recul] Attendez la fin de la calibration.");
+                return;
+            }
+            const QString weapon = weaponEdit->text().trimmed();
+            if (weapon.isEmpty()) {
+                logMessage("[Recul] Saisissez d'abord le nom de l'arme.");
+                return;
+            }
+            const auto dir = getExecutableDir() / "recoil";
+            recoilRecorder_.start(weapon.toStdString(), dir);
+            recordBtn->setText("Arreter l'enregistrement");
+            weaponCombo->setEnabled(false);
+            logMessage(QString("[Recul] Enregistrement : tirez sans toucher au stick. Dossier : %1")
+                           .arg(QString::fromStdString(dir.u8string())));
+        });
+
+        auto *calibBtn = new QPushButton("Calibrer le stick", aimSec);
+        calibBtn->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(calibBtn);
+        auto *calibTimer = new QTimer(calibBtn);
+        QObject::connect(calibTimer, &QTimer::timeout, calibBtn, [this, calibBtn, calibTimer]() {
+            if (!stickCalibrator_.active()) {
+                calibBtn->setText("Calibrer le stick");
+                calibTimer->stop();
+            }
+        });
+        QObject::connect(calibBtn, &QPushButton::clicked, this, [this, calibBtn, calibTimer]() {
+            if (stickCalibrator_.active()) {
+                stickCalibrator_.cancel();
+                logMessage("[Calib] Annulee.");
+                return;
+            }
+            if (recoilRecorder_.active()) {
+                logMessage("[Calib] Arretez d'abord l'enregistrement.");
+                return;
+            }
+            stickCalibrator_.start(getExecutableDir() / "recoil");
+            calibBtn->setText("Annuler la calibration");
+            calibTimer->start(200);
+            logMessage("[Calib] Dans 5 s : face au mur, maintenez L2 et ne touchez pas au stick (environ 17 s).");
+        });
+
         auto *roiSep = new QFrame(aimSec);
         roiSep->setFrameShape(QFrame::HLine);
         roiSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
@@ -2536,6 +2672,39 @@ protected:
     }
 
 private:
+    QString recoilFilePath(const char *name) const {
+        return QString::fromStdString((getExecutableDir() / "recoil" / name).u8string());
+    }
+
+    // recoil/armes.json : { "VEL_46": { "recul_y": 21.5 } }
+    QJsonObject readWeapons() const {
+        QFile f(recoilFilePath("armes.json"));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        return QJsonDocument::fromJson(f.readAll()).object();
+    }
+
+    void writeWeapon(const QString &name, double pct) {
+        QJsonObject all = readWeapons();
+        all.insert(name, QJsonObject{{"recul_y", std::round(pct * 10.0) / 10.0}});
+        std::error_code ec;
+        std::filesystem::create_directories(getExecutableDir() / "recoil", ec);
+        QFile f(recoilFilePath("armes.json"));
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate) || f.write(QJsonDocument(all).toJson()) < 0) {
+            logMessage("[Recul] ERREUR : ecriture de armes.json impossible.");
+        }
+    }
+
+    std::vector<std::pair<double, double>> readCalibration() const {
+        std::vector<std::pair<double, double>> out;
+        QFile f(recoilFilePath("calibration.json"));
+        if (!f.open(QIODevice::ReadOnly)) return out;
+        for (const auto &row : QJsonDocument::fromJson(f.readAll()).object().value("paliers").toArray()) {
+            const QJsonArray a = row.toArray();
+            out.emplace_back(a.at(0).toDouble(), a.at(1).toDouble());
+        }
+        return out;
+    }
+
     QString settingsFilePath() const {
         const auto p = getExecutableDir() / "VectorAim.ini";
         return QString::fromStdString(p.u8string());
@@ -3306,6 +3475,7 @@ private:
                     std::lock_guard<std::mutex> lk(capMutex_);
                     newSeq = ++capSeq_;
                     slot.seq = newSeq;
+                    slot.stamp = nowCam;
                     latestIdx_ = writeIdx;
                     capFps_ = camFps;
                 }
@@ -3589,6 +3759,11 @@ private:
             const auto [testActivePre, testRemPre] = getTestRotate();
 
             if (capError_) {
+                if (stickCalibrator_.active()) {
+                    stickCalibrator_.cancel();
+                    t2.send({1.0, 0.0, 0.0});
+                    logMessage("[Calib] Annulee : capture perdue.");
+                }
                 int wTest = 0;
                 if (testActivePre) {
                     wTest = t2.send({1.0, kTestRotateStick, 0.0});
@@ -3627,6 +3802,8 @@ private:
                 }
             }
             if (slotIdx < 0) {
+                // Aucune image : ne pas laisser une commande de calibration active sur le Titan Two
+                if (stickCalibrator_.active()) t2.send({1.0, 0.0, 0.0});
                 if (testActivePre) {
                     t2.send({1.0, kTestRotateStick, 0.0});
                     testRotateWasActive = true;
@@ -3642,6 +3819,16 @@ private:
             const int frameW = slot.width;
             const int frameH = slot.height;
             if (slot.data.empty() || frameW <= 0 || frameH <= 0) continue;
+
+            // Enregistrement du recul : mesure sur l'image native, indépendante du mode ROI / FULL
+            if (recoilRecorder_.active()) {
+                const cv::Mat measure = slot.isNv12
+                    ? cv::Mat(frameH, frameW, CV_8UC1, const_cast<uint8_t *>(slot.data.data))
+                    : slot.data;
+                const double tCap = std::chrono::duration<double>(slot.stamp.time_since_epoch()).count();
+                const std::string recMsg = recoilRecorder_.feed(measure, tCap);
+                if (!recMsg.empty()) logMessage(QString::fromStdString(recMsg));
+            }
 
             const int curRoiRadius = std::clamp(roiRadiusAtomic_.load(), 80, 500);
             const int curRoiDiam = curRoiRadius * 2;
@@ -4085,7 +4272,19 @@ private:
             // Anti-recul visuel (analyse de la montée verticale & dérive horizontale du réticule sur le plan Y 640x360)
             double recoilRx = 0.0;
             double recoilRy = 0.0;
-            if (antiRecoilEnabled_.load()) {
+            const bool recording = recoilRecorder_.active();
+            const bool calibrating = stickCalibrator_.active();
+            double calibRy = 0.0;
+            if (calibrating) {
+                const cv::Mat measure = slot.isNv12
+                    ? cv::Mat(frameH, frameW, CV_8UC1, const_cast<uint8_t *>(slot.data.data))
+                    : slot.data;
+                const double tCap = std::chrono::duration<double>(slot.stamp.time_since_epoch()).count();
+                const auto calib = stickCalibrator_.update(measure, tCap);
+                calibRy = calib.ry;
+                if (!calib.message.empty()) logMessage(QString::fromStdString(calib.message));
+            }
+            if (antiRecoilEnabled_.load() && !recording && !calibrating && recoilPct_.load() <= 0.0) {
                 const auto nowRec = std::chrono::steady_clock::now();
                 const double dtRec = std::chrono::duration<double>(nowRec - lastRecoilTime).count();
                 lastRecoilTime = nowRec;
@@ -4106,6 +4305,15 @@ private:
             int written = 0;
             double sentRx = titan::clampStick(smoothRx + recoilRx);
             double sentRy = titan::clampStick(smoothRy + recoilRy);
+            if (recording) {
+                // Aucune correction pendant la mesure : on veut le recul de l'arme seul
+                sentRx = 0.0;
+                sentRy = 0.0;
+            }
+            if (calibrating) {
+                sentRx = 0.0;
+                sentRy = calibRy;
+            }
             if (testActive) {
                 sentRx = kTestRotateStick;
                 sentRy = 0.0;
@@ -4121,7 +4329,9 @@ private:
                 std::cerr << "[Test HID] Fin rotation droite (reset {1.0, 0.0})\n";
             } else {
                 // Toujours cv_flag=1.0 pour garantir la remise à zéro (0.0, 0.0) même avec input_test.gpc
-                written = t2.send({1.0, sentRx, sentRy});
+                // 4e valeur : recul de l'arme, appliqué par le script quand L2 + R2 sont maintenus
+                const double recul = (recording || calibrating) ? 0.0 : recoilPct_.load();
+                written = t2.send({1.0, sentRx, sentRy, recul});
             }
 
             // 4) APRÈS envoi Titan Two : body.vam uniquement si l'overlay visuel est actif (1 frame sur 2)
@@ -4378,6 +4588,9 @@ private:
     std::atomic<bool> trackingActif_{true}; // Tracking tag ENEMY -> Titan Two (touche G pour ON/OFF)
     std::atomic<double> trackingGain_{1.0}; // Multiplicateur vitesse en direct (Flèche Haut/Bas ou +/-)
     std::atomic<bool> chaseBoostEnabled_{true}; // Boost de poursuite + plafond 100 % sur cibles proches rapides
+    std::atomic<double> recoilPct_{0.0}; // % de stick envoyé au script Titan Two
+    RecoilRecorder recoilRecorder_;
+    StickCalibrator stickCalibrator_;
     std::atomic<bool> antiRecoilEnabled_{false}; // Anti-recul automatique par corrélation de phase visuelle
     std::atomic<double> antiRecoilStrength_{1.0}; // Multiplicateur force anti-recul (0.20x..2.00x)
     std::atomic<double> tagOffsetXPx_{kTagAimOffsetXPx}; // Décalage horizontal par rapport au centre du tag en pixels

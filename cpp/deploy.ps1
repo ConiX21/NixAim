@@ -71,7 +71,7 @@ $rootDir  = Split-Path -Parent $cppDir
 $modelsDir = Join-Path $buildDir "models"
 $modelPairs = @(
     @{ Src = (Join-Path $rootDir "yolo26n.onnx");                          Dst = (Join-Path $modelsDir "body.vam") },
-    @{ Src = (Join-Path $rootDir "runs\detect\train-2\weights\best.onnx"); Dst = (Join-Path $modelsDir "tag.vam") }
+    @{ Src = (Join-Path $rootDir "runs\detect\train-3\weights\best.onnx"); Dst = (Join-Path $modelsDir "tag.vam") }
 )
 
 if (Test-Path $packer) {

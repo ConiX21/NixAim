@@ -1,0 +1,39 @@
+#pragma METAINFO("NixAim_Tracking_VEL46", 1, 0, "ConiX21")
+
+// Essai anti-recul VEL 46 : valeur constante pendant le tir en visee epaulee.
+// RECUL_Y en % de stick (+ = vers le bas). La vue monte encore : augmenter. Elle descend : baisser.
+fix32 RECUL_Y = 22.0;
+
+fix32 cv_flag = 0.0;
+fix32 aim_x   = 0.0;
+fix32 aim_y   = 0.0;
+fix32 out_y   = 0.0;
+
+main {
+    if (gcv_ready()) {
+        gcv_read(0, &cv_flag);
+        if (cv_flag == 1.0) {
+            gcv_read(4, &aim_x);
+            gcv_read(8, &aim_y);
+        } else {
+            aim_x = 0.0;
+            aim_y = 0.0;
+        }
+    }
+
+    // Actif uniquement lorsque L2 / LT (BUTTON_8) est maintenu
+    if (get_actual(BUTTON_8) > 0.0) {
+        if (aim_x != 0.0) {
+            set_val(STICK_1_X, clamp(get_actual(STICK_1_X) + aim_x, -100.0, 100.0));
+        }
+
+        out_y = aim_y;
+        // R2 / RT (BUTTON_5) : compensation du recul
+        if (get_actual(BUTTON_5) > 0.0) {
+            out_y = out_y + RECUL_Y;
+        }
+        if (out_y != 0.0) {
+            set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + out_y, -100.0, 100.0));
+        }
+    }
+}

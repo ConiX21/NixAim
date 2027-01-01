@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 find_package(SDL2 REQUIRED)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio dnn)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio dnn video)
 
 find_path(HIDAPI_INCLUDE_DIR NAMES hidapi/hidapi.h hidapi.h)
 find_library(HIDAPI_LIBRARY NAMES hidapi hidapi-hidraw hidapi-libusb)
