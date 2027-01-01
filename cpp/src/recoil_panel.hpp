@@ -4,6 +4,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include "ui_kit.hpp"
 #include <QDialog>
 #include <QDoubleSpinBox>
 #include <QHBoxLayout>
@@ -54,10 +55,6 @@ public:
         lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(6);
 
-        auto *title = new QLabel("Réglages par arme", this);
-        title->setStyleSheet("color: #e6edf3; font-weight: 700; background: transparent;");
-        lay->addWidget(title);
-
         combo_ = new QComboBox(this);
         combo_->setFocusPolicy(Qt::NoFocus);
         lay->addWidget(combo_);
@@ -70,7 +67,7 @@ public:
         spin_->setKeyboardTracking(false);
         spin_->setFocusPolicy(Qt::ClickFocus);
         spin_->setToolTip("Calculée à l'enregistrement. Ajustable si la vue monte ou descend encore.");
-        lay->addWidget(spin_);
+        lay->addLayout(stepper(spin_));
 
         spinX_ = new QDoubleSpinBox(this);
         spinX_->setRange(-40.0, 40.0);
@@ -80,21 +77,22 @@ public:
         spinX_->setKeyboardTracking(false);
         spinX_->setFocusPolicy(Qt::ClickFocus);
         spinX_->setToolTip("Négatif = stick vers la gauche (la vue dérive à droite), positif = vers la droite.");
-        lay->addWidget(spinX_);
+        lay->addLayout(stepper(spinX_));
 
-        rapidBox_ = new QCheckBox("Tir rapide (pistolet, coup par coup)", this);
+        rapidBox_ = new ToggleSwitch("Tir rapide (pistolet)", this);
         rapidBox_->setFocusPolicy(Qt::ClickFocus);
         rapidBox_->setToolTip("R2 maintenu : le Titan Two enchaîne les pressions. Réglage propre à cette arme.");
         lay->addWidget(rapidBox_);
 
         auto *row = new QHBoxLayout();
         newBtn_ = button("Nouvelle arme...", row);
+        newBtn_->setObjectName("primary");
         manageBtn_ = button("Gérer les armes...", row);
         lay->addLayout(row);
 
         status_ = new QLabel(this);
         status_->setWordWrap(true);
-        status_->setStyleSheet("color: #9aa4b2; font-size: 11px; background: transparent;");
+        status_->setObjectName("muted");
         lay->addWidget(status_);
 
         auto *recordRow = new QHBoxLayout();
@@ -108,7 +106,7 @@ public:
         calibLay->setContentsMargins(0, 0, 0, 0);
         calibStatus_ = new QLabel(calibBox_);
         calibStatus_->setWordWrap(true);
-        calibStatus_->setStyleSheet("color: #9aa4b2; font-size: 11px; background: transparent;");
+        calibStatus_->setObjectName("muted");
         calibLay->addWidget(calibStatus_);
         calibBtn_ = button("Calibrer le stick", nullptr);
         calibBtn_->setToolTip("À refaire si la sensibilité, le champ de vision ou le viseur changent.");
@@ -163,6 +161,27 @@ public:
 private:
     QString path(const char *name) const { return QString::fromStdString((dir_ / name).u8string()); }
     QString current() const { return combo_->currentIndex() <= 0 ? QString() : combo_->currentText(); }
+
+    // Champ encadré de deux boutons : les flèches natives s'affichent mal avec le style sombre
+    QHBoxLayout *stepper(QDoubleSpinBox *spin) {
+        spin->setButtonSymbols(QAbstractSpinBox::NoButtons);
+        spin->setSingleStep(0.5);
+        spin->setAlignment(Qt::AlignCenter);
+        auto *row = new QHBoxLayout();
+        row->setSpacing(6);
+        const auto step = [this, spin, row](const QString &text, int direction) {
+            QPushButton *b = button(text, row);
+            b->setFixedWidth(34);
+            b->setAutoRepeat(true);
+            connect(b, &QPushButton::clicked, spin, [spin, direction]() {
+                if (spin->isEnabled()) spin->stepBy(direction);
+            });
+        };
+        step(QString::fromUtf8("−"), -1);
+        row->insertWidget(1, spin, 1);
+        step("+", 1);
+        return row;
+    }
 
     QPushButton *button(const QString &text, QHBoxLayout *row) {
         auto *b = new QPushButton(text, this);

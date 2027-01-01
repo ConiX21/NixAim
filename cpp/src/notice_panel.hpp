@@ -4,6 +4,7 @@
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
+#include "ui_kit.hpp"
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -31,12 +32,8 @@ public:
         : QWidget(parent), iniPath_(iniPath), changed_(std::move(changed)) {
         load();
         auto *lay = new QVBoxLayout(this);
-        lay->setContentsMargins(0, 6, 0, 0);
+        lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(6);
-
-        auto *title = new QLabel("Message au changement d'arme", this);
-        title->setStyleSheet("color: #e6edf3; font-weight: 700; background: transparent;");
-        lay->addWidget(title);
 
         auto *enable = check("Afficher le message", cfg_.enabled, lay);
         connect(enable, &QCheckBox::toggled, this, [this](bool v) { cfg_.enabled = v; apply(); });
@@ -67,19 +64,25 @@ public:
         });
         connect(test, &QPushButton::clicked, this, [preview = std::move(preview)]() { preview(); });
 
-        auto *zoneTitle = new QLabel("Zone de lecture du nom de l'arme", this);
-        zoneTitle->setStyleSheet("color: #e6edf3; font-weight: 700; background: transparent;");
-        lay->addWidget(zoneTitle);
+        // Bloc séparé : la zone de lecture se range avec les armes
+        zoneBox_ = new QWidget(this);
+        auto *zoneLay = new QVBoxLayout(zoneBox_);
+        zoneLay->setContentsMargins(0, 0, 0, 0);
+        zoneLay->setSpacing(6);
+        auto *seen = new QLabel(zoneBox_);
+        seen->setObjectName("muted");
+        zoneLay->addWidget(seen);
 
-        auto *show = check("Montrer la zone sur la vidéo", cfg_.showZone, lay);
+        auto *show = check("Montrer la zone sur la vidéo", cfg_.showZone, zoneLay);
+        auto *fineLay = ui::fold("Ajuster la zone", zoneLay);
         connect(show, &QCheckBox::toggled, this, [this](bool v) { cfg_.showZone = v; apply(); });
 
-        auto *x = slider("Position horizontale", "", 0, 1900, cfg_.zoneX, lay);
-        auto *y = slider("Position verticale", "", 0, 1048, cfg_.zoneY, lay);
-        auto *w = slider("Largeur", "", 60, 600, cfg_.zoneW, lay);
+        auto *x = slider("Position horizontale", "", 0, 1900, cfg_.zoneX, fineLay);
+        auto *y = slider("Position verticale", "", 0, 1048, cfg_.zoneY, fineLay);
+        auto *w = slider("Largeur", "", 60, 600, cfg_.zoneW, fineLay);
 
         auto *reset = button("Zone par défaut", nullptr);
-        lay->addWidget(reset);
+        fineLay->addWidget(reset);
         connect(reset, &QPushButton::clicked, this, [x, y, w]() {
             const NoticeConfig d;
             x->setValue(d.zoneX);
@@ -87,9 +90,6 @@ public:
             w->setValue(d.zoneW);
         });
 
-        auto *seen = new QLabel(this);
-        seen->setStyleSheet("color: #9aa4b2; font-family: Consolas; font-size: 11px; background: transparent;");
-        lay->addWidget(seen);
         auto *timer = new QTimer(this);
         connect(timer, &QTimer::timeout, this, [seen, readName = std::move(readName)]() {
             if (!seen->isVisible()) return;
@@ -102,10 +102,11 @@ public:
     }
 
     const NoticeConfig &config() const { return cfg_; }
+    QWidget *zoneBox() const { return zoneBox_; }
 
 private:
     QCheckBox *check(const QString &text, bool value, QVBoxLayout *lay) {
-        auto *c = new QCheckBox(text, this);
+        auto *c = new ToggleSwitch(text, this);
         c->setChecked(value);
         c->setFocusPolicy(Qt::NoFocus);
         lay->addWidget(c);
@@ -121,7 +122,7 @@ private:
 
     QSlider *slider(const QString &name, const QString &unit, int min, int max, int &value, QVBoxLayout *lay) {
         auto *label = new QLabel(this);
-        label->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        label->setObjectName("muted");
         auto *s = new QSlider(Qt::Horizontal, this);
         s->setRange(min, max);
         s->setValue(value);
@@ -163,4 +164,5 @@ private:
     QString iniPath_;
     Changed changed_;
     NoticeConfig cfg_;
+    QWidget *zoneBox_ = nullptr;
 };

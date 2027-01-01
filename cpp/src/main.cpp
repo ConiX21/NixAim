@@ -61,6 +61,7 @@
 #include "recoil_panel.hpp"
 #include "weapon_ocr.hpp"
 #include "notice_panel.hpp"
+#include "ui_kit.hpp"
 #include <mmsystem.h>
 #include <dwmapi.h>
 #endif
@@ -549,76 +550,6 @@ inline void addCustomCrosshair(std::vector<D3DLineVertex> &out,
 } // namespace
 
 // Section repliable réutilisable pour structurer le panneau de configuration
-class CollapsibleSection : public QFrame {
-public:
-    CollapsibleSection(const QString &title,
-                       const QString &accentHex,
-                       bool expandedByDefault = true,
-                       QWidget *parent = nullptr)
-        : QFrame(parent), title_(title), expanded_(expandedByDefault) {
-        setObjectName("collapsibleSection");
-        setStyleSheet(QString(R"(
-            QFrame#collapsibleSection {
-                background-color: #1b202c;
-                border: 1px solid #2a3140;
-                border-left: 3px solid %1;
-                border-radius: 7px;
-            }
-            QPushButton#sectionHeader {
-                text-align: left;
-                background-color: #202736;
-                color: #f0f6fc;
-                border: none;
-                border-top-right-radius: 6px;
-                padding: 9px 10px;
-                font-size: 12px;
-                font-weight: 700;
-                letter-spacing: 0.5px;
-            }
-            QPushButton#sectionHeader:hover {
-                background-color: #283144;
-            }
-        )").arg(accentHex));
-
-        auto *outer = new QVBoxLayout(this);
-        outer->setContentsMargins(0, 0, 0, 0);
-        outer->setSpacing(0);
-
-        headerBtn_ = new QPushButton(this);
-        headerBtn_->setObjectName("sectionHeader");
-        headerBtn_->setFocusPolicy(Qt::NoFocus);
-        headerBtn_->setCursor(Qt::PointingHandCursor);
-        outer->addWidget(headerBtn_);
-
-        body_ = new QWidget(this);
-        body_->setStyleSheet("background: transparent;");
-        bodyLayout_ = new QVBoxLayout(body_);
-        bodyLayout_->setContentsMargins(12, 10, 12, 12);
-        bodyLayout_->setSpacing(9);
-        outer->addWidget(body_);
-
-        QObject::connect(headerBtn_, &QPushButton::clicked, this, [this]() {
-            setExpanded(!expanded_);
-        });
-        setExpanded(expandedByDefault);
-    }
-
-    QVBoxLayout *contentLayout() const { return bodyLayout_; }
-
-    void setExpanded(bool expanded) {
-        expanded_ = expanded;
-        body_->setVisible(expanded_);
-        headerBtn_->setText(QString("%1  %2").arg(expanded_ ? QString::fromUtf8("▾") : QString::fromUtf8("▸"), title_));
-    }
-
-private:
-    QString title_;
-    bool expanded_ = true;
-    QPushButton *headerBtn_ = nullptr;
-    QWidget *body_ = nullptr;
-    QVBoxLayout *bodyLayout_ = nullptr;
-};
-
 // Zone vidéo dédiée au rendu natif Direct3D 11 (120 FPS sans bloquer les widgets Qt6)
 class VideoViewport : public QWidget {
 public:
@@ -974,156 +905,9 @@ public:
         : camIndex_(camIndex), titanIndex_(titanIndex), gpuIndex_(gpuIndex) {
         setWindowTitle("VectorAim");
         resize(1480, 860);
-        setStyleSheet(R"(
-            QWidget {
-                background-color: #0f1218;
-                color: #e6edf3;
-                font-family: "Segoe UI", sans-serif;
-                font-size: 13px;
-            }
-            QSplitter::handle {
-                background-color: #212632;
-            }
-            QSplitter::handle:horizontal {
-                width: 3px;
-            }
-            QSplitter::handle:vertical {
-                height: 3px;
-            }
-            QFrame#configPanel {
-                background-color: #151922;
-                border-left: 1px solid #262c38;
-            }
-            QFrame#logPanel {
-                background-color: #12161e;
-                border-top: 1px solid #262c38;
-            }
-            QFrame#card {
-                background-color: #1b202c;
-                border: 1px solid #2a3140;
-                border-radius: 8px;
-            }
-            QLabel#appTitle {
-                font-size: 18px;
-                font-weight: 700;
-                color: #ffffff;
-                background: transparent;
-            }
-            QLabel#sectionTitle {
-                font-size: 12px;
-                font-weight: 600;
-                color: #8b949e;
-                text-transform: uppercase;
-                background: transparent;
-            }
-            QLabel#statusPill {
-                background-color: #11151d;
-                border: 1px solid #2a3140;
-                border-radius: 6px;
-                padding: 5px 8px;
-                font-family: "Consolas", monospace;
-                font-size: 12px;
-            }
-            QCheckBox {
-                spacing: 10px;
-                font-size: 14px;
-                font-weight: 600;
-                color: #f0f6fc;
-                background: transparent;
-                padding: 4px 2px;
-            }
-            QCheckBox::indicator {
-                width: 18px;
-                height: 18px;
-                border-radius: 4px;
-                border: 2px solid #4b5563;
-                background-color: #0f1218;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #22c55e;
-                border-color: #22c55e;
-            }
-            QPlainTextEdit#logView {
-                background-color: #0b0e14;
-                color: #c9d1d9;
-                border: 1px solid #212632;
-                border-radius: 6px;
-                font-family: "Consolas", monospace;
-                font-size: 11px;
-                padding: 4px;
-            }
-            QPushButton#clearBtn {
-                background-color: #1f2633;
-                color: #c9d1d9;
-                border: 1px solid #30363d;
-                border-radius: 5px;
-                padding: 3px 10px;
-                font-size: 11px;
-            }
-            QPushButton#clearBtn:hover {
-                background-color: #2b3344;
-                color: #ffffff;
-            }
-            QComboBox {
-                background-color: #11151d;
-                color: #f0f6fc;
-                border: 1px solid #303848;
-                border-radius: 5px;
-                padding: 5px 8px;
-                font-size: 12px;
-            }
-            QComboBox::drop-down {
-                border: none;
-                width: 20px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #151922;
-                color: #f0f6fc;
-                selection-background-color: #2563eb;
-                border: 1px solid #303848;
-            }
-            QSlider::groove:horizontal {
-                height: 5px;
-                background: #0f1218;
-                border: 1px solid #2a3140;
-                border-radius: 3px;
-            }
-            QSlider::sub-page:horizontal {
-                background: #38bdf8;
-                border-radius: 3px;
-            }
-            QSlider::handle:horizontal {
-                background: #f0f6fc;
-                border: 1px solid #38bdf8;
-                width: 14px;
-                margin: -5px 0;
-                border-radius: 7px;
-            }
-            QScrollArea {
-                border: none;
-                background: transparent;
-            }
-            QScrollBar:vertical {
-                background: #11151d;
-                width: 8px;
-                margin: 0px;
-                border-radius: 4px;
-            }
-            QScrollBar::handle:vertical {
-                background: #303848;
-                min-height: 24px;
-                border-radius: 4px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #475569;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
-                background: none;
-            }
-        )");
+        setObjectName("root");
+        setAttribute(Qt::WA_StyledBackground, true);
+        setStyleSheet(ui::styleSheet());
 
         // 1) Zone gauche : Pile entre Viewport Elgato (direct D3D11) et Image de test d'accroche
         viewport_ = new VideoViewport(this);
@@ -1193,25 +977,26 @@ public:
         cfgRootLayout->addWidget(titleLbl);
 
         // Bloc fixe en haut : Statut matériel + Sélection Carte d'acquisition + Sélection Jeu
-        auto *topCard = new QFrame(configPanel_);
-        topCard->setObjectName("card");
-        auto *topCardLay = new QVBoxLayout(topCard);
-        topCardLay->setContentsMargins(10, 10, 10, 10);
-        topCardLay->setSpacing(7);
+        // Voyants d'état sur une ligne, à côté du titre
+        auto *statusRow = new QHBoxLayout();
+        t2StatusLbl_ = new QLabel("● Titan Two", configPanel_);
+        t2StatusLbl_->setObjectName("statusDot");
+        capStatusLbl_ = new QLabel("● Capture", configPanel_);
+        capStatusLbl_->setObjectName("statusDot");
+        statusRow->addWidget(t2StatusLbl_);
+        statusRow->addSpacing(10);
+        statusRow->addWidget(capStatusLbl_);
+        statusRow->addStretch(1);
+        cfgRootLayout->addLayout(statusRow);
 
-        t2StatusLbl_ = new QLabel("Titan Two : Initialisation...", topCard);
-        t2StatusLbl_->setObjectName("statusPill");
-        topCardLay->addWidget(t2StatusLbl_);
-
-        capStatusLbl_ = new QLabel("Capture : Initialisation...", topCard);
-        capStatusLbl_->setObjectName("statusPill");
-        topCardLay->addWidget(capStatusLbl_);
+        auto *topCardLay = ui::fold("Source : acquisition et jeu", cfgRootLayout);
+        QWidget *topCard = topCardLay->parentWidget();
 
         // Juste en dessous du statut capture : liste directe des cartes d'acquisition compatibles (Elgato)
         auto *acqHdr = new QHBoxLayout();
         acqHdr->setContentsMargins(0, 4, 0, 0);
         auto *acqLbl = new QLabel("Carte d'acquisition", topCard);
-        acqLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        acqLbl->setObjectName("muted");
         auto *refreshAcqBtn = new QPushButton("Rafraichir", topCard);
         refreshAcqBtn->setObjectName("clearBtn");
         refreshAcqBtn->setFocusPolicy(Qt::NoFocus);
@@ -1240,7 +1025,7 @@ public:
 
         // Juste en dessous de la carte d'acquisition : liste directe des jeux
         auto *gameLbl = new QLabel("Jeu", topCard);
-        gameLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; margin-top: 2px; background: transparent;");
+        gameLbl->setObjectName("muted");
         topCardLay->addWidget(gameLbl);
 
         gameCombo_ = new QComboBox(topCard);
@@ -1252,34 +1037,26 @@ public:
         gameCombo_->setCurrentIndex(initGameIdx);
         topCardLay->addWidget(gameCombo_);
 
-        cfgRootLayout->addWidget(topCard);
-
-        // Zone scrollable VERTICALE UNIQUEMENT contenant la configuration propre au jeu sélectionné
-        auto *scroll = new QScrollArea(configPanel_);
-        scroll->setWidgetResizable(true);
-        scroll->setFrameShape(QFrame::NoFrame);
-        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-
-        gameConfigStack_ = new QStackedWidget(scroll);
-        gameConfigStack_->setStyleSheet("background: transparent;");
+        gameConfigStack_ = new QStackedWidget(configPanel_);
 
         // ══════ PAGE 0 : Call Of Duty - MW4 ══════
-        auto *codPage = new QWidget(gameConfigStack_);
-        codPage->setStyleSheet("background: transparent;");
-        auto *sectionsLayout = new QVBoxLayout(codPage);
-        sectionsLayout->setContentsMargins(0, 2, 4, 4);
-        sectionsLayout->setSpacing(10);
+        auto *codTabs = new ui::Tabs(gameConfigStack_);
+        QVBoxLayout *aimTab = codTabs->add("Visée");
+        QVBoxLayout *weaponTab = codTabs->add("Armes");
+        QVBoxLayout *screenTab = codTabs->add("Écran");
+        QWidget *aimSec = aimTab->parentWidget();
 
-        auto *codHdr = new QLabel("CONFIGURATION — CALL OF DUTY - MW4", codPage);
-        codHdr->setObjectName("sectionTitle");
-        sectionsLayout->addWidget(codHdr);
+        // ─── Onglet Visée ───
+        aimCheckBox_ = new ToggleSwitch("", aimSec);
+        aimCheckBox_->setAccessibleName("Activer l'aide à la visée");
+        auto *assistLay = ui::card("Assistance", aimTab, aimCheckBox_);
+        auto *anchorLay = ui::card("Point d'accroche", aimTab);
+        auto *roiLay = ui::card("Zone de détection", aimTab);
+        auto *randAimCheck = new ToggleSwitch("", aimSec);
+        randAimCheck->setAccessibleName("Tir aléatoire");
+        auto *randLay = ui::card("Tir aléatoire", aimTab, randAimCheck);
+        aimTab->addStretch(1);
 
-        // ── Section 1 (CoD MW4 — prioritaire) : AIM CONFIGURATION ──
-        auto *aimSec = new CollapsibleSection("AIM CONFIGURATION", "#22c55e", false, codPage);
-        auto *aimLay = aimSec->contentLayout();
-
-        aimCheckBox_ = new QCheckBox("Activer l'Aim Assist", aimSec);
         aimCheckBox_->setChecked(trackingActif_.load());
         aimCheckBox_->setFocusPolicy(Qt::NoFocus);
         QObject::connect(aimCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
@@ -1287,111 +1064,52 @@ public:
             saveSettings();
             logMessage(QString("[Aim] Aim Assist : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
         });
-        aimLay->addWidget(aimCheckBox_);
-
-        overlayCheckBox_ = new QCheckBox("Activer l'overlay", aimSec);
-        overlayCheckBox_->setChecked(showOverlays_.load());
-        overlayCheckBox_->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(overlayCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
-            showOverlays_.store(checked);
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            saveSettings();
-            logMessage(QString("[Aim] Overlay : %1").arg(checked ? "ON" : "OFF"));
-        });
-        aimLay->addWidget(overlayCheckBox_);
-
-        auto *enemyOverlayCheck = new QCheckBox("Overlay ennemis", aimSec);
-        enemyOverlayCheck->setChecked(aimOverlayCfg_.showEnemies);
-        enemyOverlayCheck->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(enemyOverlayCheck, &QCheckBox::toggled, this, [this](bool checked) {
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                aimOverlayCfg_.showEnemies = checked;
-            }
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            saveSettings();
-            logMessage(QString("[Aim] Overlay ennemis : %1").arg(checked ? "ON" : "OFF"));
-        });
-        aimLay->addWidget(enemyOverlayCheck);
-
-        auto *allyOverlayCheck = new QCheckBox("Overlay allies", aimSec);
-        allyOverlayCheck->setChecked(aimOverlayCfg_.showAllies);
-        allyOverlayCheck->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(allyOverlayCheck, &QCheckBox::toggled, this, [this](bool checked) {
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                aimOverlayCfg_.showAllies = checked;
-            }
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            saveSettings();
-            logMessage(QString("[Aim] Overlay allies : %1").arg(checked ? "ON" : "OFF"));
-        });
-        aimLay->addWidget(allyOverlayCheck);
-
-        auto *genericBodyCheck = new QCheckBox("Cadre detection personne", aimSec);
-        genericBodyCheck->setChecked(aimOverlayCfg_.showGenericBody);
-        genericBodyCheck->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(genericBodyCheck, &QCheckBox::toggled, this, [this](bool checked) {
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                aimOverlayCfg_.showGenericBody = checked;
-            }
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            saveSettings();
-            logMessage(QString("[Aim] Cadre generique personne : %1").arg(checked ? "ON" : "OFF"));
-        });
-        aimLay->addWidget(genericBodyCheck);
-
         // Position d'accroche du tracking (X / Y) + bouton image de test
-        auto *anchorSep = new QFrame(aimSec);
-        anchorSep->setFrameShape(QFrame::HLine);
-        anchorSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
-        aimLay->addWidget(anchorSep);
-
-        auto *anchorTitleLbl = new QLabel("Point d'accroche du tracking", aimSec);
-        anchorTitleLbl->setStyleSheet("color: #f0f6fc; font-size: 11px; font-weight: 700; background: transparent;");
-        aimLay->addWidget(anchorTitleLbl);
 
         const int initOffX = int(std::round(tagOffsetXPx_.load()));
         const int initOffY = int(std::round(tagOffsetYPx_.load()));
 
+        ui::segmented(anchorLay, {"Tête", "Torse", "Perso"},
+                      [this](int i) { if (i < 2) setTagOffsets(0, i == 0 ? 22 : 55, true); },
+                      [this]() {
+                          const int x = int(std::round(tagOffsetXPx_.load())), y = int(std::round(tagOffsetYPx_.load()));
+                          return x != 0 ? 2 : (y == 22 ? 0 : (y == 55 ? 1 : 2));
+                      }, uiSync_);
+        auto *fineLay = ui::fold("Réglage fin", anchorLay);
+
         // Décalage X
         auto *offXHdr = new QHBoxLayout();
         auto *offXLbl = new QLabel("Position X", aimSec);
-        offXLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        offXLbl->setObjectName("muted");
         offsetXValLbl_ = new QLabel(QString("%1%2 px").arg(initOffX >= 0 ? "+" : "").arg(initOffX), aimSec);
-        offsetXValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        offsetXValLbl_->setObjectName("value");
         offXHdr->addWidget(offXLbl);
         offXHdr->addStretch(1);
         offXHdr->addWidget(offsetXValLbl_);
-        aimLay->addLayout(offXHdr);
+        fineLay->addLayout(offXHdr);
 
         offsetXSlider_ = new QSlider(Qt::Horizontal, aimSec);
         offsetXSlider_->setRange(-100, 100);
         offsetXSlider_->setValue(initOffX);
         offsetXSlider_->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(offsetXSlider_);
+        fineLay->addWidget(offsetXSlider_);
 
         // Décalage Y
         auto *offYHdr = new QHBoxLayout();
         auto *offYLbl = new QLabel("Position Y", aimSec);
-        offYLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        offYLbl->setObjectName("muted");
         offsetYValLbl_ = new QLabel(QString("%1%2 px").arg(initOffY >= 0 ? "+" : "").arg(initOffY), aimSec);
-        offsetYValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        offsetYValLbl_->setObjectName("value");
         offYHdr->addWidget(offYLbl);
         offYHdr->addStretch(1);
         offYHdr->addWidget(offsetYValLbl_);
-        aimLay->addLayout(offYHdr);
+        fineLay->addLayout(offYHdr);
 
         offsetYSlider_ = new QSlider(Qt::Horizontal, aimSec);
         offsetYSlider_->setRange(-50, 150);
         offsetYSlider_->setValue(initOffY);
         offsetYSlider_->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(offsetYSlider_);
+        fineLay->addWidget(offsetYSlider_);
 
         QObject::connect(offsetXSlider_, &QSlider::valueChanged, this, [this](int val) {
             setTagOffsets(val, int(std::round(tagOffsetYPx_.load())), false);
@@ -1411,26 +1129,6 @@ public:
                            .arg(int(std::round(tagOffsetXPx_.load())))
                            .arg(int(std::round(tagOffsetYPx_.load()))));
         });
-
-        auto *anchorPresetRow = new QHBoxLayout();
-        anchorPresetRow->setSpacing(6);
-        auto *headPresetBtn = new QPushButton("Tete (0, +22)", aimSec);
-        headPresetBtn->setObjectName("clearBtn");
-        headPresetBtn->setFocusPolicy(Qt::NoFocus);
-        headPresetBtn->setCursor(Qt::PointingHandCursor);
-        QObject::connect(headPresetBtn, &QPushButton::clicked, this, [this]() {
-            setTagOffsets(0, 22, true);
-        });
-        auto *chestPresetBtn = new QPushButton("Torse (0, +55)", aimSec);
-        chestPresetBtn->setObjectName("clearBtn");
-        chestPresetBtn->setFocusPolicy(Qt::NoFocus);
-        chestPresetBtn->setCursor(Qt::PointingHandCursor);
-        QObject::connect(chestPresetBtn, &QPushButton::clicked, this, [this]() {
-            setTagOffsets(0, 55, true);
-        });
-        anchorPresetRow->addWidget(headPresetBtn);
-        anchorPresetRow->addWidget(chestPresetBtn);
-        aimLay->addLayout(anchorPresetRow);
 
         // Bouton image de test d'accroche (remplace la fenêtre de jeu par l'image + rond plein rouge)
         testPreviewBtn_ = new QPushButton("Image de test d'accroche", aimSec);
@@ -1459,50 +1157,43 @@ public:
         QObject::connect(testPreviewBtn_, &QPushButton::toggled, this, [this](bool checked) {
             setTestPreviewMode(checked);
         });
-        aimLay->addWidget(testPreviewBtn_);
+        anchorLay->addWidget(testPreviewBtn_);
 
         // Mode tir aléatoire (oscillation fluide dans un rond de taille variable autour du point d'accroche)
-        auto *randSep = new QFrame(aimSec);
-        randSep->setFrameShape(QFrame::HLine);
-        randSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
-        aimLay->addWidget(randSep);
 
-        auto *randAimCheck = new QCheckBox("Tir aleatoire (humain)", aimSec);
         randAimCheck->setChecked(randomAimEnabled_.load());
         randAimCheck->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(randAimCheck);
-
-        auto *randModeLbl = new QLabel("Mode de zone aleatoire", aimSec);
-        randModeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        aimLay->addWidget(randModeLbl);
+        auto *randModeLbl = new QLabel("Forme de la zone", aimSec);
+        randModeLbl->setObjectName("muted");
+        randLay->addWidget(randModeLbl);
 
         auto *randModeCombo = new QComboBox(aimSec);
         randModeCombo->setFocusPolicy(Qt::NoFocus);
         randModeCombo->addItems({
-            "Rond centre (accroche)",
-            "Ovale vertical (tete -> torse)",
-            "Zone libre (X / Y independant)"
+            "Rond centré (accroche)",
+            "Ovale vertical (tête → torse)",
+            "Zone libre (X / Y indépendants)"
         });
         randModeCombo->setCurrentIndex(std::clamp(randomAimMode_.load(), 0, 2));
         randModeCombo->setEnabled(randomAimEnabled_.load());
-        aimLay->addWidget(randModeCombo);
+        randLay->addWidget(randModeCombo);
 
         auto *randRadHdr = new QHBoxLayout();
-        auto *randRadLbl = new QLabel("Taille zone aleatoire (rayon)", aimSec);
-        randRadLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *randRadLbl = new QLabel("Rayon", aimSec);
+        randRadLbl->setObjectName("muted");
         auto *randRadValLbl = new QLabel(QString("%1 px").arg(randomAimRadiusPx_.load()), aimSec);
-        randRadValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        randRadValLbl->setObjectName("value");
         randRadHdr->addWidget(randRadLbl);
         randRadHdr->addStretch(1);
         randRadHdr->addWidget(randRadValLbl);
-        aimLay->addLayout(randRadHdr);
+        randLay->addLayout(randRadHdr);
 
         auto *randRadSlider = new QSlider(Qt::Horizontal, aimSec);
         randRadSlider->setRange(4, 60);
         randRadSlider->setValue(randomAimRadiusPx_.load());
         randRadSlider->setFocusPolicy(Qt::NoFocus);
         randRadSlider->setEnabled(randomAimEnabled_.load());
-        aimLay->addWidget(randRadSlider);
+        randLay->addWidget(randRadSlider);
 
         // Position indépendante X / Y (affichée uniquement en mode "Zone libre")
         auto *randFreeBox = new QWidget(aimSec);
@@ -1515,10 +1206,10 @@ public:
         const int initRandY = int(std::round(randomOffsetYPx_.load()));
 
         auto *randXHdr = new QHBoxLayout();
-        auto *randXLbl = new QLabel("Zone aleatoire X", randFreeBox);
-        randXLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *randXLbl = new QLabel("Décalage X", randFreeBox);
+        randXLbl->setObjectName("muted");
         randOffXValLbl_ = new QLabel(QString("%1%2 px").arg(initRandX >= 0 ? "+" : "").arg(initRandX), randFreeBox);
-        randOffXValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        randOffXValLbl_->setObjectName("value");
         randXHdr->addWidget(randXLbl);
         randXHdr->addStretch(1);
         randXHdr->addWidget(randOffXValLbl_);
@@ -1531,10 +1222,10 @@ public:
         randFreeLay->addWidget(randOffXSlider_);
 
         auto *randYHdr = new QHBoxLayout();
-        auto *randYLbl = new QLabel("Zone aleatoire Y", randFreeBox);
-        randYLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *randYLbl = new QLabel("Décalage Y", randFreeBox);
+        randYLbl->setObjectName("muted");
         randOffYValLbl_ = new QLabel(QString("%1%2 px").arg(initRandY >= 0 ? "+" : "").arg(initRandY), randFreeBox);
-        randOffYValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        randOffYValLbl_->setObjectName("value");
         randYHdr->addWidget(randYLbl);
         randYHdr->addStretch(1);
         randYHdr->addWidget(randOffYValLbl_);
@@ -1552,7 +1243,7 @@ public:
         randFreeLay->addWidget(randFreeHint);
 
         randFreeBox->setVisible(randomAimEnabled_.load() && randomAimMode_.load() == 2);
-        aimLay->addWidget(randFreeBox);
+        randLay->addWidget(randFreeBox);
 
         auto syncRandomPreview = [this]() {
             if (aimPreview_) {
@@ -1620,26 +1311,22 @@ public:
         });
 
         // Vitesse / Douceur du tracking (presets Sniper / Normal / Rapide)
-        auto *gainSep = new QFrame(aimSec);
-        gainSep->setFrameShape(QFrame::HLine);
-        gainSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
-        aimLay->addWidget(gainSep);
 
         auto *gainHdr = new QHBoxLayout();
         auto *gainLbl = new QLabel("Vitesse du tracking", aimSec);
-        gainLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        gainLbl->setObjectName("muted");
         gainValLbl_ = new QLabel(QString("%1x").arg(trackingGain_.load(), 0, 'f', 2), aimSec);
-        gainValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        gainValLbl_->setObjectName("value");
         gainHdr->addWidget(gainLbl);
         gainHdr->addStretch(1);
         gainHdr->addWidget(gainValLbl_);
-        aimLay->addLayout(gainHdr);
+        assistLay->addLayout(gainHdr);
 
         gainSlider_ = new QSlider(Qt::Horizontal, aimSec);
         gainSlider_->setRange(25, 200);
         gainSlider_->setValue(std::clamp(int(std::round(trackingGain_.load() * 100.0)), 25, 200));
         gainSlider_->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(gainSlider_);
+        assistLay->addWidget(gainSlider_);
 
         QObject::connect(gainSlider_, &QSlider::valueChanged, this, [this](int val) {
             setTrackingGain(val / 100.0, false);
@@ -1649,28 +1336,15 @@ public:
             logMessage(QString("[Aim] Vitesse tracking : %1x").arg(trackingGain_.load(), 0, 'f', 2));
         });
 
-        auto *gainPresetRow = new QHBoxLayout();
-        gainPresetRow->setSpacing(6);
-        const std::array<std::pair<const char *, double>, 3> gainPresets = {{
-            {"Sniper", 0.55},
-            {"Normal", 1.00},
-            {"Rapide", 1.45}
-        }};
-        for (const auto &gp : gainPresets) {
-            auto *btn = new QPushButton(gp.first, aimSec);
-            btn->setObjectName("clearBtn");
-            btn->setFocusPolicy(Qt::NoFocus);
-            btn->setCursor(Qt::PointingHandCursor);
-            const double val = gp.second;
-            QObject::connect(btn, &QPushButton::clicked, this, [this, val]() {
-                setTrackingGain(val, true);
-            });
-            gainPresetRow->addWidget(btn);
-        }
-        aimLay->addLayout(gainPresetRow);
+        ui::segmented(assistLay, {"Sniper", "Normal", "Rapide"},
+                      [this](int i) { setTrackingGain(i == 0 ? 0.55 : (i == 1 ? 1.00 : 1.45), true); },
+                      [this]() {
+                          const int g = int(std::round(trackingGain_.load() * 100.0));
+                          return g == 55 ? 0 : (g == 100 ? 1 : (g == 145 ? 2 : -1));
+                      }, uiSync_);
 
         // Case à cocher : Boost de poursuite (cibles proches rapides / strafe / glissade)
-        auto *chaseBoostCheck = new QCheckBox("Boost poursuite (cible proche)", aimSec);
+        auto *chaseBoostCheck = new ToggleSwitch("Boost poursuite (cible proche)", aimSec);
         chaseBoostCheck->setChecked(chaseBoostEnabled_.load());
         chaseBoostCheck->setFocusPolicy(Qt::NoFocus);
         QObject::connect(chaseBoostCheck, &QCheckBox::toggled, this, [this](bool checked) {
@@ -1678,18 +1352,10 @@ public:
             saveSettings();
             logMessage(QString("[Aim] Boost poursuite : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
         });
-        aimLay->addWidget(chaseBoostCheck);
+        assistLay->addWidget(chaseBoostCheck);
 
-        auto *roiSep = new QFrame(aimSec);
-        roiSep->setFrameShape(QFrame::HLine);
-        roiSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
-        aimLay->addWidget(roiSep);
 
         // Forme du ROI (Carré / Rond — impacte le rendu ET la détection/tracking)
-        auto *roiShapeLbl = new QLabel("Forme du ROI", aimSec);
-        roiShapeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        aimLay->addWidget(roiShapeLbl);
-
         auto *roiShapeCombo = new QComboBox(aimSec);
         roiShapeCombo->setFocusPolicy(Qt::NoFocus);
         roiShapeCombo->addItems({"Carre", "Rond"});
@@ -1704,12 +1370,14 @@ public:
             dispCv_.notify_one();
             logMessage(QString("[Aim] Forme ROI : %1").arg(roiShapeCombo->itemText(idx)));
         });
-        aimLay->addWidget(roiShapeCombo);
+        roiShapeCombo->hide(); // porte l'état ; affiché sous forme de boutons
+        ui::segmented(roiLay, {"Carré", "Rond"}, [roiShapeCombo](int i) { roiShapeCombo->setCurrentIndex(i); },
+                      [roiShapeCombo]() { return roiShapeCombo->currentIndex(); }, uiSync_);
 
         // Couleur du ROI
         auto *roiColHdr = new QHBoxLayout();
-        auto *roiColLbl = new QLabel("Couleur du ROI", aimSec);
-        roiColLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *roiColLbl = new QLabel("Couleur", aimSec);
+        roiColLbl->setObjectName("muted");
         auto *roiColPreview = new QLabel(aimSec);
         roiColPreview->setFixedSize(22, 14);
         auto updateRoiColorPreview = [roiColPreview](const QColor &c) {
@@ -1720,7 +1388,7 @@ public:
         roiColHdr->addWidget(roiColLbl);
         roiColHdr->addStretch(1);
         roiColHdr->addWidget(roiColPreview);
-        aimLay->addLayout(roiColHdr);
+        roiLay->addLayout(roiColHdr);
 
         auto *roiSwatchRow = new QHBoxLayout();
         roiSwatchRow->setSpacing(6);
@@ -1749,7 +1417,7 @@ public:
             sw->setFocusPolicy(Qt::NoFocus);
             sw->setCursor(Qt::PointingHandCursor);
             sw->setStyleSheet(QString(
-                "QPushButton { background-color: %1; border: 1px solid #475569; border-radius: 4px; }"
+                "QPushButton { background-color: %1; border: 2px solid #1a2130; border-radius: 11px; padding: 0; }"
                 "QPushButton:hover { border: 2px solid #ffffff; }").arg(pc.name()));
             QObject::connect(sw, &QPushButton::clicked, this, [applyRoiColor, pc]() {
                 applyRoiColor(pc);
@@ -1772,27 +1440,27 @@ public:
         });
         roiSwatchRow->addStretch(1);
         roiSwatchRow->addWidget(roiPickBtn);
-        aimLay->addLayout(roiSwatchRow);
+        roiLay->addLayout(roiSwatchRow);
 
         // Taille du ROI (rayon 80..500 px, défaut = 320 px -> zone 640x640)
         auto *roiSizeHdr = new QHBoxLayout();
-        auto *roiSizeLbl = new QLabel("Taille du ROI (rayon)", aimSec);
-        roiSizeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *roiSizeLbl = new QLabel("Rayon", aimSec);
+        roiSizeLbl->setObjectName("muted");
         auto *roiSizeValLbl = new QLabel(QString("%1 px (%2x%2)")
                                              .arg(aimOverlayCfg_.roiRadiusPx)
                                              .arg(aimOverlayCfg_.roiRadiusPx * 2),
                                          aimSec);
-        roiSizeValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        roiSizeValLbl->setObjectName("value");
         roiSizeHdr->addWidget(roiSizeLbl);
         roiSizeHdr->addStretch(1);
         roiSizeHdr->addWidget(roiSizeValLbl);
-        aimLay->addLayout(roiSizeHdr);
+        roiLay->addLayout(roiSizeHdr);
 
         auto *roiSizeSlider = new QSlider(Qt::Horizontal, aimSec);
         roiSizeSlider->setRange(80, 500);
         roiSizeSlider->setValue(aimOverlayCfg_.roiRadiusPx);
         roiSizeSlider->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(roiSizeSlider);
+        roiLay->addWidget(roiSizeSlider);
 
         auto *roiPresetRow = new QHBoxLayout();
         roiPresetRow->setSpacing(6);
@@ -1825,7 +1493,7 @@ public:
 
         const std::array<std::pair<const char *, int>, 3> roiSizePresets = {{
             {"160", 160},
-            {"Defaut 320", 320},
+            {"Défaut 320", 320},
             {"440", 440}
         }};
         for (const auto &pr : roiSizePresets) {
@@ -1839,48 +1507,100 @@ public:
             });
             roiPresetRow->addWidget(btn);
         }
-        aimLay->addLayout(roiPresetRow);
+        roiLay->addLayout(roiPresetRow);
 
-        sectionsLayout->addWidget(aimSec);
-
-        // ── Section ANTI-RECUL : armes, enregistrement, calibration ──
-        auto *recoilSec = new CollapsibleSection("ARMES", "#ef4444", false, codPage);
-        auto *recoilLay = recoilSec->contentLayout();
+        // ─── Onglet Armes ───
+        auto *weaponLay = ui::card("Arme en main", weaponTab);
+        QWidget *weaponSec = weaponTab->parentWidget();
 
         // Anti-recul par arme (interface dans recoil_panel.hpp)
         recoilPanel_ = new RecoilPanel(recoilRecorder_, stickCalibrator_, recoilPct_, recoilXPct_, rapidFire_, getExecutableDir() / "recoil",
                                           settingsFilePath(), [this](const QString &m) { logMessage(m); },
-                                          [this]() { return readWeaponName(); }, recoilSec);
+                                          [this]() { return readWeaponName(); }, weaponSec);
         recoilPanel_->setNotify([this](const QString &name, bool applied) {
             showNotice(applied ? QString("La courbe de \"%1\" est appliquée").arg(name)
                                : QString("Aucune courbe pour \"%1\"").arg(name));
         });
         recoilPanel_->setGuide([this](const QString &text, int ms) { showGuide(text, ms); });
-        recoilLay->addWidget(recoilPanel_);
+        weaponLay->addWidget(recoilPanel_);
 
-        // ── Calibration du stick droit : globale, indépendante des armes ──
-        auto *stickSec = new CollapsibleSection("STICK DROIT", "#a855f7", false, codPage);
-        stickSec->contentLayout()->addWidget(recoilPanel_->calibrationBox());
-        sectionsLayout->addWidget(stickSec);
+        // Calibration du stick droit : globale, indépendante des armes
+        ui::card("Stick droit", weaponTab)->addWidget(recoilPanel_->calibrationBox());
 
-        sectionsLayout->addWidget(recoilSec);
+        // ─── Onglet Écran ───
+        QWidget *screenSec = screenTab->parentWidget();
 
+        overlayCheckBox_ = new ToggleSwitch("", screenSec);
+        overlayCheckBox_->setAccessibleName("Activer l'overlay");
+        overlayCheckBox_->setChecked(showOverlays_.load());
+        overlayCheckBox_->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(overlayCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
+            showOverlays_.store(checked);
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+            logMessage(QString("[Aim] Overlay : %1").arg(checked ? "ON" : "OFF"));
+        });
+        auto *overlayLay = ui::card("Overlays", screenTab, overlayCheckBox_);
+
+        auto *enemyOverlayCheck = new ToggleSwitch("Ennemis", screenSec);
+        enemyOverlayCheck->setChecked(aimOverlayCfg_.showEnemies);
+        enemyOverlayCheck->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(enemyOverlayCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.showEnemies = checked;
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+            logMessage(QString("[Aim] Overlay ennemis : %1").arg(checked ? "ON" : "OFF"));
+        });
+        overlayLay->addWidget(enemyOverlayCheck);
+
+        auto *allyOverlayCheck = new ToggleSwitch("Alliés", screenSec);
+        allyOverlayCheck->setChecked(aimOverlayCfg_.showAllies);
+        allyOverlayCheck->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(allyOverlayCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.showAllies = checked;
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+            logMessage(QString("[Aim] Overlay allies : %1").arg(checked ? "ON" : "OFF"));
+        });
+        overlayLay->addWidget(allyOverlayCheck);
+
+        auto *genericBodyCheck = new ToggleSwitch("Cadre des personnes", screenSec);
+        genericBodyCheck->setChecked(aimOverlayCfg_.showGenericBody);
+        genericBodyCheck->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(genericBodyCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.showGenericBody = checked;
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+            logMessage(QString("[Aim] Cadre generique personne : %1").arg(checked ? "ON" : "OFF"));
+        });
+        overlayLay->addWidget(genericBodyCheck);
 
         // ── Section 2 (CoD MW4) : CROSSHAIR CONFIGURATION ──
-        auto *crossSec = new CollapsibleSection("CROSSHAIR CONFIGURATION", "#38bdf8", false, codPage);
-        auto *crossLay = crossSec->contentLayout();
-
-        auto *crossCheck = new QCheckBox("Activer le crosshair", crossSec);
+        auto *crossCheck = new ToggleSwitch("", screenSec);
+        crossCheck->setAccessibleName("Activer le crosshair");
         crossCheck->setChecked(crosshairCfg_.enabled);
         crossCheck->setFocusPolicy(Qt::NoFocus);
-        crossLay->addWidget(crossCheck);
+        auto *crossLay = ui::card("Crosshair", screenTab, crossCheck);
 
         // Style de crosshair
-        auto *styleLbl = new QLabel("Style", crossSec);
-        styleLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *styleLbl = new QLabel("Style", screenSec);
+        styleLbl->setObjectName("muted");
         crossLay->addWidget(styleLbl);
 
-        auto *styleCombo = new QComboBox(crossSec);
+        auto *styleCombo = new QComboBox(screenSec);
         styleCombo->setFocusPolicy(Qt::NoFocus);
         styleCombo->addItems({"Croix (+)", "Croix ouverte", "Point", "Cercle", "Croix + Cercle"});
         styleCombo->setCurrentIndex(crosshairCfg_.style);
@@ -1888,9 +1608,9 @@ public:
 
         // Couleur du crosshair (palette rapide + sélecteur libre)
         auto *colorHdr = new QHBoxLayout();
-        auto *colorLbl = new QLabel("Couleur", crossSec);
-        colorLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *colorPreview = new QLabel(crossSec);
+        auto *colorLbl = new QLabel("Couleur", screenSec);
+        colorLbl->setObjectName("muted");
+        auto *colorPreview = new QLabel(screenSec);
         colorPreview->setFixedSize(22, 14);
         auto updateColorPreview = [colorPreview](const QColor &c) {
             colorPreview->setStyleSheet(
@@ -1924,19 +1644,19 @@ public:
             logMessage(QString("[Crosshair] Couleur : %1").arg(c.name().toUpper()));
         };
         for (const QColor &pc : presets) {
-            auto *sw = new QPushButton(crossSec);
+            auto *sw = new QPushButton(screenSec);
             sw->setFixedSize(22, 22);
             sw->setFocusPolicy(Qt::NoFocus);
             sw->setCursor(Qt::PointingHandCursor);
             sw->setStyleSheet(QString(
-                "QPushButton { background-color: %1; border: 1px solid #475569; border-radius: 4px; }"
+                "QPushButton { background-color: %1; border: 2px solid #1a2130; border-radius: 11px; padding: 0; }"
                 "QPushButton:hover { border: 2px solid #ffffff; }").arg(pc.name()));
             QObject::connect(sw, &QPushButton::clicked, this, [applyCrosshairColor, pc]() {
                 applyCrosshairColor(pc);
             });
             swatchRow->addWidget(sw);
         }
-        auto *pickColorBtn = new QPushButton("...", crossSec);
+        auto *pickColorBtn = new QPushButton("...", screenSec);
         pickColorBtn->setObjectName("clearBtn");
         pickColorBtn->setFixedHeight(22);
         pickColorBtn->setFocusPolicy(Qt::NoFocus);
@@ -1956,16 +1676,16 @@ public:
 
         // Taille du crosshair
         auto *sizeHdr = new QHBoxLayout();
-        auto *sizeLbl = new QLabel("Taille", crossSec);
-        sizeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *sizeValLbl = new QLabel(QString("%1 px").arg(crosshairCfg_.sizePx), crossSec);
-        sizeValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        auto *sizeLbl = new QLabel("Taille", screenSec);
+        sizeLbl->setObjectName("muted");
+        auto *sizeValLbl = new QLabel(QString("%1 px").arg(crosshairCfg_.sizePx), screenSec);
+        sizeValLbl->setObjectName("value");
         sizeHdr->addWidget(sizeLbl);
         sizeHdr->addStretch(1);
         sizeHdr->addWidget(sizeValLbl);
         crossLay->addLayout(sizeHdr);
 
-        auto *sizeSlider = new QSlider(Qt::Horizontal, crossSec);
+        auto *sizeSlider = new QSlider(Qt::Horizontal, screenSec);
         sizeSlider->setRange(4, 40);
         sizeSlider->setValue(crosshairCfg_.sizePx);
         sizeSlider->setFocusPolicy(Qt::NoFocus);
@@ -1973,16 +1693,16 @@ public:
 
         // Épaisseur du trait
         auto *thickHdr = new QHBoxLayout();
-        auto *thickLbl = new QLabel("Epaisseur du trait", crossSec);
-        thickLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *thickValLbl = new QLabel(QString("%1 px").arg(crosshairCfg_.thicknessPx), crossSec);
-        thickValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        auto *thickLbl = new QLabel("Épaisseur du trait", screenSec);
+        thickLbl->setObjectName("muted");
+        auto *thickValLbl = new QLabel(QString("%1 px").arg(crosshairCfg_.thicknessPx), screenSec);
+        thickValLbl->setObjectName("value");
         thickHdr->addWidget(thickLbl);
         thickHdr->addStretch(1);
         thickHdr->addWidget(thickValLbl);
         crossLay->addLayout(thickHdr);
 
-        auto *thickSlider = new QSlider(Qt::Horizontal, crossSec);
+        auto *thickSlider = new QSlider(Qt::Horizontal, screenSec);
         thickSlider->setRange(1, 6);
         thickSlider->setValue(crosshairCfg_.thicknessPx);
         thickSlider->setFocusPolicy(Qt::NoFocus);
@@ -2026,28 +1746,25 @@ public:
             dispCv_.notify_one();
         });
 
-        sectionsLayout->addWidget(crossSec);
-
         // ── Section 3 (CoD MW4) : AFFICHAGE (FPS / vitesse cam / couleur / taille / position) ──
-        auto *dispSec = new CollapsibleSection("AFFICHAGE", "#f59e0b", false, codPage);
-        auto *dispLay = dispSec->contentLayout();
+        auto *dispLay = ui::card("Informations", screenTab);
 
-        auto *fpsCheck = new QCheckBox("Afficher les FPS", dispSec);
+        auto *fpsCheck = new ToggleSwitch("Afficher les FPS", screenSec);
         fpsCheck->setChecked(displayCfg_.showFps);
         fpsCheck->setFocusPolicy(Qt::NoFocus);
         dispLay->addWidget(fpsCheck);
 
-        auto *camCheck = new QCheckBox("Afficher la vitesse cam", dispSec);
+        auto *camCheck = new ToggleSwitch("Afficher la vitesse cam", screenSec);
         camCheck->setChecked(displayCfg_.showCamFps);
         camCheck->setFocusPolicy(Qt::NoFocus);
         dispLay->addWidget(camCheck);
 
         // Position à l'écran
-        auto *posLbl = new QLabel("Position a l'ecran", dispSec);
-        posLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *posLbl = new QLabel("Position à l'écran", screenSec);
+        posLbl->setObjectName("muted");
         dispLay->addWidget(posLbl);
 
-        auto *posCombo = new QComboBox(dispSec);
+        auto *posCombo = new QComboBox(screenSec);
         posCombo->setFocusPolicy(Qt::NoFocus);
         posCombo->addItems({"Haut-Gauche", "Haut-Centre", "Haut-Droite", "Bas-Gauche", "Bas-Centre", "Bas-Droite"});
         posCombo->setCurrentIndex(displayCfg_.position);
@@ -2055,9 +1772,9 @@ public:
 
         // Couleur du texte Affichage
         auto *dispColHdr = new QHBoxLayout();
-        auto *dispColLbl = new QLabel("Couleur", dispSec);
-        dispColLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *dispColPreview = new QLabel(dispSec);
+        auto *dispColLbl = new QLabel("Couleur", screenSec);
+        dispColLbl->setObjectName("muted");
+        auto *dispColPreview = new QLabel(screenSec);
         dispColPreview->setFixedSize(22, 14);
         auto updateDispColorPreview = [dispColPreview](const QColor &c) {
             dispColPreview->setStyleSheet(
@@ -2088,19 +1805,19 @@ public:
             logMessage(QString("[Affichage] Couleur : %1").arg(c.name().toUpper()));
         };
         for (const QColor &pc : dispPresets) {
-            auto *sw = new QPushButton(dispSec);
+            auto *sw = new QPushButton(screenSec);
             sw->setFixedSize(22, 22);
             sw->setFocusPolicy(Qt::NoFocus);
             sw->setCursor(Qt::PointingHandCursor);
             sw->setStyleSheet(QString(
-                "QPushButton { background-color: %1; border: 1px solid #475569; border-radius: 4px; }"
+                "QPushButton { background-color: %1; border: 2px solid #1a2130; border-radius: 11px; padding: 0; }"
                 "QPushButton:hover { border: 2px solid #ffffff; }").arg(pc.name()));
             QObject::connect(sw, &QPushButton::clicked, this, [applyDispColor, pc]() {
                 applyDispColor(pc);
             });
             dispSwatchRow->addWidget(sw);
         }
-        auto *dispPickBtn = new QPushButton("...", dispSec);
+        auto *dispPickBtn = new QPushButton("...", screenSec);
         dispPickBtn->setObjectName("clearBtn");
         dispPickBtn->setFixedHeight(22);
         dispPickBtn->setFocusPolicy(Qt::NoFocus);
@@ -2115,16 +1832,16 @@ public:
 
         // Taille du texte
         auto *dispSizeHdr = new QHBoxLayout();
-        auto *dispSizeLbl = new QLabel("Taille du texte", dispSec);
-        dispSizeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *dispSizeValLbl = new QLabel(QString("%1 px").arg(displayCfg_.fontSizePx), dispSec);
-        dispSizeValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        auto *dispSizeLbl = new QLabel("Taille du texte", screenSec);
+        dispSizeLbl->setObjectName("muted");
+        auto *dispSizeValLbl = new QLabel(QString("%1 px").arg(displayCfg_.fontSizePx), screenSec);
+        dispSizeValLbl->setObjectName("value");
         dispSizeHdr->addWidget(dispSizeLbl);
         dispSizeHdr->addStretch(1);
         dispSizeHdr->addWidget(dispSizeValLbl);
         dispLay->addLayout(dispSizeHdr);
 
-        auto *dispSizeSlider = new QSlider(Qt::Horizontal, dispSec);
+        auto *dispSizeSlider = new QSlider(Qt::Horizontal, screenSec);
         dispSizeSlider->setRange(10, 32);
         dispSizeSlider->setValue(displayCfg_.fontSizePx);
         dispSizeSlider->setFocusPolicy(Qt::NoFocus);
@@ -2163,7 +1880,7 @@ public:
             overlayDirty_ = true;
             dispCv_.notify_one();
         });
-        dispLay->addWidget(new NoticePanel(
+        auto *noticePanel = new NoticePanel(
             settingsFilePath(),
             [this](const NoticeConfig &cfg) {
                 noticeCfg_ = cfg;
@@ -2178,15 +1895,16 @@ public:
                 dispCv_.notify_one();
             },
             [this]() { showNotice("La courbe de \"TEST\" est appliquée"); },
-            [this]() { return readWeaponName(); }, dispSec));
+            [this]() { return readWeaponName(); }, screenSec);
+        ui::card("Message au changement d'arme", screenTab)->addWidget(noticePanel);
+        ui::card("Lecture du nom", weaponTab)->addWidget(noticePanel->zoneBox());
+        screenTab->addStretch(1);
+        weaponTab->addStretch(1);
 
-        sectionsLayout->addWidget(dispSec);
-        sectionsLayout->addStretch(1);
-        gameConfigStack_->addWidget(codPage);
+        gameConfigStack_->addWidget(codTabs);
 
         // ══════ PAGE 1 : Fortnite (configuration dédiée indépendante de CoD) ══════
         auto *fnPage = new QWidget(gameConfigStack_);
-        fnPage->setStyleSheet("background: transparent;");
         auto *fnLayout = new QVBoxLayout(fnPage);
         fnLayout->setContentsMargins(0, 2, 4, 4);
         fnLayout->setSpacing(10);
@@ -2231,8 +1949,7 @@ public:
             logMessage(QString("[Jeu] Profil selectionne : %1").arg(games_[idx].displayName));
         });
 
-        scroll->setWidget(gameConfigStack_);
-        cfgRootLayout->addWidget(scroll, 1);
+        cfgRootLayout->addWidget(gameConfigStack_, 1);
 
         auto *hintLbl = new QLabel(
             "1-4: Profils vue | F: Plein ecran | R: Overlays | G: Aim | Q: Quitter",
@@ -2302,6 +2019,7 @@ public:
         QObject::connect(hudTimer, &QTimer::timeout, this, [this]() {
             refreshHudTexture();
             refreshSidebarStatus();
+            for (const auto &sync : uiSync_) sync();
         });
         hudTimer->start(100);
 
@@ -2653,7 +2371,7 @@ private:
                 testPreviewBtn_->setChecked(enabled);
                 testPreviewBtn_->blockSignals(false);
             }
-            testPreviewBtn_->setText(enabled ? "Retour a la fenetre de jeu" : "Image de test d'accroche");
+            testPreviewBtn_->setText(enabled ? "Retour à la fenêtre de jeu" : "Image de test d'accroche");
         }
         if (enabled && aimPreview_) {
             aimPreview_->setOffset(int(std::round(tagOffsetXPx_.load())), int(std::round(tagOffsetYPx_.load())));
@@ -2786,11 +2504,9 @@ private:
         if (t2StatusLbl_ && t2State != lastUiT2State_) {
             lastUiT2State_ = t2State;
             const bool t2Ok = (t2State == 1);
-            t2StatusLbl_->setText(t2Ok ? "Titan Two : CONNECTE" : "Titan Two : HORS LIGNE");
-            t2StatusLbl_->setStyleSheet(
-                t2Ok
-                    ? "QLabel#statusPill { color: #4ade80; border-color: #22c55e; background-color: #0e1f16; border-radius: 6px; padding: 5px 8px; font-family: Consolas; font-size: 12px; }"
-                    : "QLabel#statusPill { color: #f87171; border-color: #ef4444; background-color: #261216; border-radius: 6px; padding: 5px 8px; font-family: Consolas; font-size: 12px; }");
+            t2StatusLbl_->setText("● Titan Two");
+            t2StatusLbl_->setToolTip(t2Ok ? "Connecté" : "Hors ligne");
+            t2StatusLbl_->setStyleSheet(t2Ok ? "color: #4ade80;" : "color: #f87171;");
         }
 
         const bool capOk = captureConnectedAtomic_.load();
@@ -2802,16 +2518,10 @@ private:
         const QString capKey = QString("%1|%2").arg(capOk ? 1 : 0).arg(capName);
         if (capStatusLbl_ && capKey != lastUiCapKey_) {
             lastUiCapKey_ = capKey;
-            if (capOk) {
-                const QString display = capName.isEmpty() ? "Elgato" : capName;
-                capStatusLbl_->setText(QString("Capture : %1").arg(display));
-                capStatusLbl_->setStyleSheet(
-                    "QLabel#statusPill { color: #4ade80; border-color: #22c55e; background-color: #0e1f16; border-radius: 6px; padding: 5px 8px; font-family: Consolas; font-size: 12px; }");
-            } else {
-                capStatusLbl_->setText("Capture : NON CONNECTEE");
-                capStatusLbl_->setStyleSheet(
-                    "QLabel#statusPill { color: #f87171; border-color: #ef4444; background-color: #261216; border-radius: 6px; padding: 5px 8px; font-family: Consolas; font-size: 12px; }");
-            }
+            const QString display = !capOk ? "Non connectée" : (capName.isEmpty() ? "Elgato" : capName);
+            capStatusLbl_->setText("● Capture");
+            capStatusLbl_->setToolTip(display);
+            capStatusLbl_->setStyleSheet(capOk ? "color: #4ade80;" : "color: #f87171;");
         }
     }
     void refreshHudTexture() {
@@ -4308,6 +4018,7 @@ private:
     QFrame *logPanel_ = nullptr;
     QStackedWidget *gameConfigStack_ = nullptr;
     QCheckBox *aimCheckBox_ = nullptr;
+    std::vector<std::function<void()>> uiSync_; // boutons à choix unique à tenir à jour
     QCheckBox *overlayCheckBox_ = nullptr;
     QSlider *offsetXSlider_ = nullptr;
     QSlider *offsetYSlider_ = nullptr;
