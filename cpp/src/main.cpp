@@ -12,6 +12,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QMetaObject>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPen>
 #include <QPlainTextEdit>
@@ -44,10 +45,12 @@
 #include <memory>
 #include <mutex>
 #include <opencv2/opencv.hpp>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "cod_test_image.hpp"
 #include "titan_hid.hpp"
 #include "yolo.hpp"
 #ifdef _WIN32
@@ -178,8 +181,67 @@ constexpr double kAimDeadzonePx  = 6.0;   // Zone morte en pixels autour du curs
 constexpr double kMinStick       = 18.0;  // Valeur stick minimale hors zone morte (franchit la deadzone manette)
 constexpr double kMaxStick       = 85.0;  // Vitesse max envoyée au stick droit (-100..100)
 constexpr double kStickGamma     = 0.65;  // Courbe de réponse (<1 = plus réactif près du centre)
-constexpr double kSmoothStick    = 0.20;  // Lissage léger (réactif sans retard)
-constexpr double kTagAimOffsetPx = 40.0;  // Décalage en pixels sous le bas du tag ENEMY (vise la tête)
+constexpr double kSmoothStick     = 0.20;  // Lissage léger (réactif sans retard)
+constexpr double kTagAimOffsetXPx    = 0.0;   // Décalage horizontal en pixels par rapport au centre du tag ENEMY
+constexpr double kTagAimOffsetPx     = 40.0;  // Décalage vertical en pixels sous le bas du tag ENEMY (vise la tête)
+constexpr int    kDefaultRandRadPx   = 16;    // Rayon par défaut du rond de tir aléatoire (px)
+constexpr double kTestTagOriginX     = 110.0; // Centre horizontal du tag QQQ_123 dans l'image de test (228x341)
+constexpr double kTestTagOriginY     = 113.0; // Bas du texte QQQ_123 dans l'image de test (à Y=+40 -> tête à y=153)
+
+// Oscillateur fluide et borné dans un disque de rayon R (comportement organique humain)
+struct SmoothDiskOscillator {
+    std::mt19937 rng{std::random_device{}()};
+    double curX = 0.0;
+    double curY = 0.0;
+    double goalX = 0.0;
+    double goalY = 0.0;
+    double timeLeftSec = 0.0;
+    double phase = 0.0;
+
+    void reset() {
+        curX = curY = goalX = goalY = 0.0;
+        timeLeftSec = 0.0;
+    }
+
+    void pickNewGoal(double radiusPx) {
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::uniform_real_distribution<double> uDur(0.18, 0.42);
+        constexpr double kTwoPi = 6.283185307179586;
+        const double ang = u01(rng) * kTwoPi;
+        const double r = radiusPx * (0.25 + 0.75 * std::sqrt(u01(rng)));
+        goalX = std::cos(ang) * r;
+        goalY = std::sin(ang) * r;
+        timeLeftSec = uDur(rng);
+    }
+
+    void step(double dtSec, double radiusPx) {
+        if (radiusPx <= 0.5) {
+            reset();
+            return;
+        }
+        dtSec = std::clamp(dtSec, 0.001, 0.1);
+        timeLeftSec -= dtSec;
+        const double distToGoal = std::hypot(goalX - curX, goalY - curY);
+        if (timeLeftSec <= 0.0 || distToGoal < std::max(1.5, radiusPx * 0.12)) {
+            pickNewGoal(radiusPx);
+        }
+        const double alpha = 1.0 - std::exp(-dtSec * 6.5);
+        curX += (goalX - curX) * alpha;
+        curY += (goalY - curY) * alpha;
+
+        phase += dtSec * 7.5;
+        const double micro = std::min(1.8, radiusPx * 0.08);
+        curX += std::cos(phase) * micro * dtSec * 4.0;
+        curY += std::sin(phase * 1.37) * micro * dtSec * 4.0;
+
+        const double mag = std::hypot(curX, curY);
+        if (mag > radiusPx) {
+            const double s = radiusPx / mag;
+            curX *= s;
+            curY *= s;
+        }
+    }
+};
 constexpr double kDeltaT         = 0.040;
 constexpr double kVelLissage     = 0.60;
 constexpr double kVelMaxPxS      = 1000.0;
@@ -541,6 +603,239 @@ private:
     bool started_ = false;
 };
 
+// Widget de prévisualisation pour régler visuellement le point d'accroche (X, Y) sur une image de test
+class AimTestPreviewWidget : public QWidget {
+public:
+    std::function<void(int, int)> onOffsetPicked;
+
+    explicit AimTestPreviewWidget(QWidget *parent = nullptr) : QWidget(parent) {
+        setMinimumSize(640, 360);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        setCursor(Qt::CrossCursor);
+        loadEmbeddedImage();
+
+        animTimer_ = new QTimer(this);
+        animTimer_->setInterval(33); // ~30 FPS pour visualiser l'oscillation fluide en temps réel
+        QObject::connect(animTimer_, &QTimer::timeout, this, [this]() {
+            if (!isVisible() || !randomEnabled_) return;
+            osc_.step(0.033, double(randomRadiusPx_));
+            update();
+        });
+    }
+
+    void setOffset(int xPx, int yPx) {
+        if (offsetX_ == xPx && offsetY_ == yPx) return;
+        offsetX_ = xPx;
+        offsetY_ = yPx;
+        update();
+    }
+
+    void setRandomZone(bool enabled, int radiusPx) {
+        randomEnabled_ = enabled;
+        randomRadiusPx_ = std::clamp(radiusPx, 4, 60);
+        if (!randomEnabled_) {
+            osc_.reset();
+            if (animTimer_) animTimer_->stop();
+        } else if (isVisible() && animTimer_ && !animTimer_->isActive()) {
+            animTimer_->start();
+        }
+        update();
+    }
+
+protected:
+    void showEvent(QShowEvent *e) override {
+        QWidget::showEvent(e);
+        if (randomEnabled_ && animTimer_ && !animTimer_->isActive()) {
+            animTimer_->start();
+        }
+    }
+
+    void hideEvent(QHideEvent *e) override {
+        QWidget::hideEvent(e);
+        if (animTimer_ && animTimer_->isActive()) {
+            animTimer_->stop();
+        }
+    }
+
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.fillRect(rect(), QColor(11, 14, 20));
+
+        // Bandeau d'information en haut
+        const QRect topBar(0, 0, width(), 38);
+        p.fillRect(topBar, QColor(20, 25, 35, 240));
+        p.setPen(QColor(42, 49, 64));
+        p.drawLine(0, topBar.bottom(), width(), topBar.bottom());
+
+        QFont hdrFont("Segoe UI");
+        hdrFont.setPixelSize(13);
+        hdrFont.setBold(true);
+        p.setFont(hdrFont);
+        p.setPen(QColor(240, 246, 252));
+        const QString xStr = QString("%1%2 px").arg(offsetX_ >= 0 ? "+" : "").arg(offsetX_);
+        const QString yStr = QString("%1%2 px").arg(offsetY_ >= 0 ? "+" : "").arg(offsetY_);
+        const QString randStr = randomEnabled_
+                                    ? QString("    |    Tir aleatoire : ON (R=%1 px)").arg(randomRadiusPx_)
+                                    : QString("    |    Tir aleatoire : OFF");
+        p.drawText(topBar.adjusted(14, 0, -14, 0),
+                   Qt::AlignVCenter | Qt::AlignLeft,
+                   QString("MODE TEST ACCROCHE — Call Of Duty - MW4    |    X : %1    Y : %2%3").arg(xStr, yStr, randStr));
+
+        if (img_.isNull()) {
+            p.setPen(QColor(248, 113, 113));
+            p.drawText(rect(), Qt::AlignCenter, "Image de test indisponible");
+            return;
+        }
+
+        const QRectF imgRect = computeImageRect();
+        lastImgRect_ = imgRect;
+
+        // Cadre autour de l'image de test
+        p.setPen(QPen(QColor(56, 66, 86), 2.0));
+        p.drawRect(imgRect.adjusted(-1.0, -1.0, 1.0, 1.0));
+        p.drawImage(imgRect, img_);
+
+        const double scale = imgRect.width() / double(img_.width());
+
+        // Repère discret du tag QQQ_123 (origine 0, 0)
+        const QRectF tagBox(
+            imgRect.left() + 72.0 * scale,
+            imgRect.top() + 94.0 * scale,
+            67.0 * scale,
+            19.0 * scale);
+        QPen tagPen(QColor(250, 204, 21, 180), 1.5, Qt::DashLine);
+        p.setPen(tagPen);
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(tagBox);
+
+        const QPointF originPt(
+            imgRect.left() + kTestTagOriginX * scale,
+            imgRect.top() + kTestTagOriginY * scale);
+        const QPointF anchorPt(
+            imgRect.left() + (kTestTagOriginX + offsetX_) * scale,
+            imgRect.top() + (kTestTagOriginY + offsetY_) * scale);
+
+        // Ligne pointillée reliant l'origine du tag au point d'accroche
+        QPen linkPen(QColor(255, 255, 255, 160), 1.4, Qt::DashLine);
+        p.setPen(linkPen);
+        p.drawLine(originPt, anchorPt);
+
+        // Petit point jaune discret sur l'origine (0, 0)
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(250, 204, 21, 220));
+        p.drawEllipse(originPt, 3.0, 3.0);
+
+        // Si le mode tir aléatoire est activé : affiche le rond de dispersion variable + point oscillant
+        if (randomEnabled_) {
+            const double zoneRad = std::max(6.0, double(randomRadiusPx_) * scale);
+            p.setPen(QPen(QColor(239, 68, 68, 225), 2.0));
+            p.setBrush(QColor(239, 68, 68, 60));
+            p.drawEllipse(anchorPt, zoneRad, zoneRad);
+
+            // Repère central discret (croix blanche au centre du rond)
+            p.setPen(QPen(QColor(255, 255, 255, 170), 1.2));
+            p.drawLine(QPointF(anchorPt.x() - 4.0, anchorPt.y()), QPointF(anchorPt.x() + 4.0, anchorPt.y()));
+            p.drawLine(QPointF(anchorPt.x(), anchorPt.y() - 4.0), QPointF(anchorPt.x(), anchorPt.y() + 4.0));
+
+            // Rond plein rouge en mouvement fluide dans la zone aléatoire
+            const QPointF oscPt(
+                anchorPt.x() + osc_.curX * scale,
+                anchorPt.y() + osc_.curY * scale);
+            const double dotRadius = std::clamp(scale * 4.5, 5.5, 11.0);
+            p.setPen(QPen(QColor(255, 255, 255, 235), 1.8));
+            p.setBrush(QColor(239, 30, 30, 245));
+            p.drawEllipse(oscPt, dotRadius, dotRadius);
+        } else {
+            // Rond plein rouge fixe indiquant la position d'accroche du tracking
+            const double dotRadius = std::clamp(scale * 5.5, 7.0, 14.0);
+            p.setPen(QPen(QColor(255, 255, 255, 235), 2.0));
+            p.setBrush(QColor(239, 30, 30, 245));
+            p.drawEllipse(anchorPt, dotRadius, dotRadius);
+        }
+
+        // Indication en bas
+        QFont hintFont("Segoe UI");
+        hintFont.setPixelSize(11);
+        p.setFont(hintFont);
+        p.setPen(QColor(154, 164, 178));
+        p.drawText(QRect(12, height() - 30, width() - 24, 24),
+                   Qt::AlignCenter,
+                   "Ajustez X / Y et le rayon aleatoire a droite ou cliquez / glissez directement sur l'image");
+    }
+
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton) {
+            dragging_ = true;
+            pickAt(e->position());
+        }
+        QWidget::mousePressEvent(e);
+    }
+
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (dragging_ && (e->buttons() & Qt::LeftButton)) {
+            pickAt(e->position());
+        }
+        QWidget::mouseMoveEvent(e);
+    }
+
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton) {
+            dragging_ = false;
+        }
+        QWidget::mouseReleaseEvent(e);
+    }
+
+private:
+    void loadEmbeddedImage() {
+        cv::Mat raw(1, static_cast<int>(assets::kCodMw4TestJpgSize), CV_8UC1,
+                    const_cast<uint8_t *>(assets::kCodMw4TestJpg));
+        cv::Mat bgr = cv::imdecode(raw, cv::IMREAD_COLOR);
+        if (bgr.empty()) return;
+        cv::Mat rgb;
+        cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
+        img_ = QImage(rgb.data, rgb.cols, rgb.rows, static_cast<int>(rgb.step), QImage::Format_RGB888).copy();
+    }
+
+    QRectF computeImageRect() const {
+        const double topPad = 52.0;
+        const double botPad = 38.0;
+        const double sidePad = 24.0;
+        const double availW = std::max(100.0, double(width()) - sidePad * 2.0);
+        const double availH = std::max(100.0, double(height()) - topPad - botPad);
+        const double scale = std::min(availW / double(img_.width()), availH / double(img_.height()));
+        const double drawW = img_.width() * scale;
+        const double drawH = img_.height() * scale;
+        const double x = (width() - drawW) * 0.5;
+        const double y = topPad + (availH - drawH) * 0.5;
+        return QRectF(x, y, drawW, drawH);
+    }
+
+    void pickAt(const QPointF &pos) {
+        if (img_.isNull() || lastImgRect_.width() <= 1.0) return;
+        const double scale = lastImgRect_.width() / double(img_.width());
+        const double imgX = (pos.x() - lastImgRect_.left()) / scale;
+        const double imgY = (pos.y() - lastImgRect_.top()) / scale;
+        const int newX = std::clamp(int(std::round(imgX - kTestTagOriginX)), -100, 100);
+        const int newY = std::clamp(int(std::round(imgY - kTestTagOriginY)), -50, 150);
+        offsetX_ = newX;
+        offsetY_ = newY;
+        update();
+        if (onOffsetPicked) onOffsetPicked(newX, newY);
+    }
+
+    QImage img_;
+    QRectF lastImgRect_;
+    int offsetX_ = 0;
+    int offsetY_ = 40;
+    bool randomEnabled_ = false;
+    int randomRadiusPx_ = kDefaultRandRadPx;
+    SmoothDiskOscillator osc_;
+    QTimer *animTimer_ = nullptr;
+    bool dragging_ = false;
+};
+
 class Fenetre : public QWidget {
 public:
     Fenetre(int camIndex, int titanIndex, int gpuIndex)
@@ -698,7 +993,7 @@ public:
             }
         )");
 
-        // 1) Viewport Elgato (gauche)
+        // 1) Zone gauche : Pile entre Viewport Elgato (direct D3D11) et Image de test d'accroche
         viewport_ = new VideoViewport(this);
         viewport_->onReady = [this](void *nativeHwnd, int w, int h) {
 #ifdef _WIN32
@@ -727,6 +1022,19 @@ public:
         // 2) Panel de configuration (droite, largeur fixe non redimensionnable, scroll vertical uniquement)
         games_ = getSupportedGames();
         loadSettings();
+
+        aimPreview_ = new AimTestPreviewWidget(this);
+        aimPreview_->setOffset(int(std::round(tagOffsetXPx_.load())), int(std::round(tagOffsetYPx_.load())));
+        aimPreview_->setRandomZone(randomAimEnabled_.load(), randomAimRadiusPx_.load());
+        aimPreview_->onOffsetPicked = [this](int xPx, int yPx) {
+            setTagOffsets(xPx, yPx, false);
+        };
+
+        leftStack_ = new QStackedWidget(this);
+        leftStack_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        leftStack_->addWidget(viewport_);   // index 0 : flux jeu Elgato D3D11
+        leftStack_->addWidget(aimPreview_); // index 1 : image de test d'accroche
+        leftStack_->setCurrentIndex(0);
 
         configPanel_ = new QFrame(this);
         configPanel_->setObjectName("configPanel");
@@ -822,7 +1130,375 @@ public:
         codHdr->setObjectName("sectionTitle");
         sectionsLayout->addWidget(codHdr);
 
-        // ── Section 1 (CoD MW4) : CROSSHAIR CONFIGURATION ──
+        // ── Section 1 (CoD MW4 — prioritaire) : AIM CONFIGURATION ──
+        auto *aimSec = new CollapsibleSection("AIM CONFIGURATION", "#22c55e", false, codPage);
+        auto *aimLay = aimSec->contentLayout();
+
+        aimCheckBox_ = new QCheckBox("Activer l'Aim Assist", aimSec);
+        aimCheckBox_->setChecked(trackingActif_.load());
+        aimCheckBox_->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(aimCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
+            trackingActif_.store(checked);
+            logMessage(QString("[Aim] Aim Assist : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
+        });
+        aimLay->addWidget(aimCheckBox_);
+
+        overlayCheckBox_ = new QCheckBox("Activer l'overlay", aimSec);
+        overlayCheckBox_->setChecked(showOverlays_.load());
+        overlayCheckBox_->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(overlayCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
+            showOverlays_.store(checked);
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            logMessage(QString("[Aim] Overlay : %1").arg(checked ? "ON" : "OFF"));
+        });
+        aimLay->addWidget(overlayCheckBox_);
+
+        auto *genericBodyCheck = new QCheckBox("Cadre detection personne", aimSec);
+        genericBodyCheck->setChecked(aimOverlayCfg_.showGenericBody);
+        genericBodyCheck->setFocusPolicy(Qt::NoFocus);
+        QObject::connect(genericBodyCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.showGenericBody = checked;
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            logMessage(QString("[Aim] Cadre generique personne : %1").arg(checked ? "ON" : "OFF"));
+        });
+        aimLay->addWidget(genericBodyCheck);
+
+        // Position d'accroche du tracking (X / Y) + bouton image de test
+        auto *anchorSep = new QFrame(aimSec);
+        anchorSep->setFrameShape(QFrame::HLine);
+        anchorSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
+        aimLay->addWidget(anchorSep);
+
+        auto *anchorTitleLbl = new QLabel("Point d'accroche du tracking", aimSec);
+        anchorTitleLbl->setStyleSheet("color: #f0f6fc; font-size: 11px; font-weight: 700; background: transparent;");
+        aimLay->addWidget(anchorTitleLbl);
+
+        const int initOffX = int(std::round(tagOffsetXPx_.load()));
+        const int initOffY = int(std::round(tagOffsetYPx_.load()));
+
+        // Décalage X
+        auto *offXHdr = new QHBoxLayout();
+        auto *offXLbl = new QLabel("Position X", aimSec);
+        offXLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        offsetXValLbl_ = new QLabel(QString("%1%2 px").arg(initOffX >= 0 ? "+" : "").arg(initOffX), aimSec);
+        offsetXValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        offXHdr->addWidget(offXLbl);
+        offXHdr->addStretch(1);
+        offXHdr->addWidget(offsetXValLbl_);
+        aimLay->addLayout(offXHdr);
+
+        offsetXSlider_ = new QSlider(Qt::Horizontal, aimSec);
+        offsetXSlider_->setRange(-100, 100);
+        offsetXSlider_->setValue(initOffX);
+        offsetXSlider_->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(offsetXSlider_);
+
+        // Décalage Y
+        auto *offYHdr = new QHBoxLayout();
+        auto *offYLbl = new QLabel("Position Y", aimSec);
+        offYLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        offsetYValLbl_ = new QLabel(QString("%1%2 px").arg(initOffY >= 0 ? "+" : "").arg(initOffY), aimSec);
+        offsetYValLbl_->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        offYHdr->addWidget(offYLbl);
+        offYHdr->addStretch(1);
+        offYHdr->addWidget(offsetYValLbl_);
+        aimLay->addLayout(offYHdr);
+
+        offsetYSlider_ = new QSlider(Qt::Horizontal, aimSec);
+        offsetYSlider_->setRange(-50, 150);
+        offsetYSlider_->setValue(initOffY);
+        offsetYSlider_->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(offsetYSlider_);
+
+        QObject::connect(offsetXSlider_, &QSlider::valueChanged, this, [this](int val) {
+            setTagOffsets(val, int(std::round(tagOffsetYPx_.load())), false);
+        });
+        QObject::connect(offsetXSlider_, &QSlider::sliderReleased, this, [this]() {
+            logMessage(QString("[Aim] Accroche : X=%1 px, Y=%2 px")
+                           .arg(int(std::round(tagOffsetXPx_.load())))
+                           .arg(int(std::round(tagOffsetYPx_.load()))));
+        });
+        QObject::connect(offsetYSlider_, &QSlider::valueChanged, this, [this](int val) {
+            setTagOffsets(int(std::round(tagOffsetXPx_.load())), val, false);
+        });
+        QObject::connect(offsetYSlider_, &QSlider::sliderReleased, this, [this]() {
+            logMessage(QString("[Aim] Accroche : X=%1 px, Y=%2 px")
+                           .arg(int(std::round(tagOffsetXPx_.load())))
+                           .arg(int(std::round(tagOffsetYPx_.load()))));
+        });
+
+        auto *anchorPresetRow = new QHBoxLayout();
+        anchorPresetRow->setSpacing(6);
+        auto *headPresetBtn = new QPushButton("Tete (0, +40)", aimSec);
+        headPresetBtn->setObjectName("clearBtn");
+        headPresetBtn->setFocusPolicy(Qt::NoFocus);
+        headPresetBtn->setCursor(Qt::PointingHandCursor);
+        QObject::connect(headPresetBtn, &QPushButton::clicked, this, [this]() {
+            setTagOffsets(0, 40, true);
+        });
+        auto *chestPresetBtn = new QPushButton("Torse (0, +75)", aimSec);
+        chestPresetBtn->setObjectName("clearBtn");
+        chestPresetBtn->setFocusPolicy(Qt::NoFocus);
+        chestPresetBtn->setCursor(Qt::PointingHandCursor);
+        QObject::connect(chestPresetBtn, &QPushButton::clicked, this, [this]() {
+            setTagOffsets(0, 75, true);
+        });
+        anchorPresetRow->addWidget(headPresetBtn);
+        anchorPresetRow->addWidget(chestPresetBtn);
+        aimLay->addLayout(anchorPresetRow);
+
+        // Bouton image de test d'accroche (remplace la fenêtre de jeu par l'image + rond plein rouge)
+        testPreviewBtn_ = new QPushButton("Image de test d'accroche", aimSec);
+        testPreviewBtn_->setCheckable(true);
+        testPreviewBtn_->setFocusPolicy(Qt::NoFocus);
+        testPreviewBtn_->setCursor(Qt::PointingHandCursor);
+        testPreviewBtn_->setStyleSheet(R"(
+            QPushButton {
+                background-color: #1e293b;
+                color: #f0f6fc;
+                border: 1px solid #3b82f6;
+                border-radius: 5px;
+                padding: 6px 10px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #26354d;
+            }
+            QPushButton:checked {
+                background-color: #7f1d1d;
+                border-color: #ef4444;
+                color: #ffffff;
+            }
+        )");
+        QObject::connect(testPreviewBtn_, &QPushButton::toggled, this, [this](bool checked) {
+            setTestPreviewMode(checked);
+        });
+        aimLay->addWidget(testPreviewBtn_);
+
+        // Mode tir aléatoire (oscillation fluide dans un rond de taille variable autour du point d'accroche)
+        auto *randSep = new QFrame(aimSec);
+        randSep->setFrameShape(QFrame::HLine);
+        randSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
+        aimLay->addWidget(randSep);
+
+        auto *randAimCheck = new QCheckBox("Tir aleatoire (humain)", aimSec);
+        randAimCheck->setChecked(randomAimEnabled_.load());
+        randAimCheck->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(randAimCheck);
+
+        auto *randRadHdr = new QHBoxLayout();
+        auto *randRadLbl = new QLabel("Rayon du rond aleatoire", aimSec);
+        randRadLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *randRadValLbl = new QLabel(QString("%1 px").arg(randomAimRadiusPx_.load()), aimSec);
+        randRadValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        randRadHdr->addWidget(randRadLbl);
+        randRadHdr->addStretch(1);
+        randRadHdr->addWidget(randRadValLbl);
+        aimLay->addLayout(randRadHdr);
+
+        auto *randRadSlider = new QSlider(Qt::Horizontal, aimSec);
+        randRadSlider->setRange(4, 60);
+        randRadSlider->setValue(randomAimRadiusPx_.load());
+        randRadSlider->setFocusPolicy(Qt::NoFocus);
+        randRadSlider->setEnabled(randomAimEnabled_.load());
+        aimLay->addWidget(randRadSlider);
+
+        QObject::connect(randAimCheck, &QCheckBox::toggled, this, [this, randRadSlider](bool checked) {
+            randomAimEnabled_.store(checked);
+            randRadSlider->setEnabled(checked);
+            if (aimPreview_) {
+                aimPreview_->setRandomZone(checked, randomAimRadiusPx_.load());
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            logMessage(QString("[Aim] Tir aleatoire (humain) : %1 (rayon %2 px)")
+                           .arg(checked ? "ACTIVE" : "DESACTIVE")
+                           .arg(randomAimRadiusPx_.load()));
+        });
+        QObject::connect(randRadSlider, &QSlider::valueChanged, this, [this, randRadValLbl](int val) {
+            const int r = std::clamp(val, 4, 60);
+            randomAimRadiusPx_.store(r);
+            randRadValLbl->setText(QString("%1 px").arg(r));
+            if (aimPreview_) {
+                aimPreview_->setRandomZone(randomAimEnabled_.load(), r);
+            }
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+        });
+        QObject::connect(randRadSlider, &QSlider::sliderReleased, this, [this]() {
+            logMessage(QString("[Aim] Rayon tir aleatoire : %1 px").arg(randomAimRadiusPx_.load()));
+        });
+
+        auto *roiSep = new QFrame(aimSec);
+        roiSep->setFrameShape(QFrame::HLine);
+        roiSep->setStyleSheet("background-color: #2a3140; max-height: 1px; margin-top: 2px; margin-bottom: 2px;");
+        aimLay->addWidget(roiSep);
+
+        // Forme du ROI (Carré / Rond — impacte le rendu ET la détection/tracking)
+        auto *roiShapeLbl = new QLabel("Forme du ROI", aimSec);
+        roiShapeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        aimLay->addWidget(roiShapeLbl);
+
+        auto *roiShapeCombo = new QComboBox(aimSec);
+        roiShapeCombo->setFocusPolicy(Qt::NoFocus);
+        roiShapeCombo->addItems({"Carre", "Rond"});
+        roiShapeCombo->setCurrentIndex(aimOverlayCfg_.roiShape);
+        QObject::connect(roiShapeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, roiShapeCombo](int idx) {
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.roiShape = idx;
+            }
+            roiShapeAtomic_.store(idx);
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            logMessage(QString("[Aim] Forme ROI : %1").arg(roiShapeCombo->itemText(idx)));
+        });
+        aimLay->addWidget(roiShapeCombo);
+
+        // Couleur du ROI
+        auto *roiColHdr = new QHBoxLayout();
+        auto *roiColLbl = new QLabel("Couleur du ROI", aimSec);
+        roiColLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *roiColPreview = new QLabel(aimSec);
+        roiColPreview->setFixedSize(22, 14);
+        auto updateRoiColorPreview = [roiColPreview](const QColor &c) {
+            roiColPreview->setStyleSheet(
+                QString("background-color: %1; border: 1px solid #cbd5e1; border-radius: 3px;").arg(c.name()));
+        };
+        updateRoiColorPreview(aimOverlayCfg_.roiColor);
+        roiColHdr->addWidget(roiColLbl);
+        roiColHdr->addStretch(1);
+        roiColHdr->addWidget(roiColPreview);
+        aimLay->addLayout(roiColHdr);
+
+        auto *roiSwatchRow = new QHBoxLayout();
+        roiSwatchRow->setSpacing(6);
+        const std::array<QColor, 6> roiPresets = {
+            QColor(0, 217, 72),   // Vert
+            QColor(0, 220, 255),  // Cyan
+            QColor(255, 42, 42),  // Rouge
+            QColor(255, 230, 0),  // Jaune
+            QColor(255, 255, 255),// Blanc
+            QColor(168, 85, 247)  // Violet
+        };
+        auto applyRoiColor = [this, updateRoiColorPreview](const QColor &c) {
+            if (!c.isValid()) return;
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.roiColor = c;
+            }
+            updateRoiColorPreview(c);
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            logMessage(QString("[Aim] Couleur ROI : %1").arg(c.name().toUpper()));
+        };
+        for (const QColor &pc : roiPresets) {
+            auto *sw = new QPushButton(aimSec);
+            sw->setFixedSize(22, 22);
+            sw->setFocusPolicy(Qt::NoFocus);
+            sw->setCursor(Qt::PointingHandCursor);
+            sw->setStyleSheet(QString(
+                "QPushButton { background-color: %1; border: 1px solid #475569; border-radius: 4px; }"
+                "QPushButton:hover { border: 2px solid #ffffff; }").arg(pc.name()));
+            QObject::connect(sw, &QPushButton::clicked, this, [applyRoiColor, pc]() {
+                applyRoiColor(pc);
+            });
+            roiSwatchRow->addWidget(sw);
+        }
+        auto *roiPickBtn = new QPushButton("...", aimSec);
+        roiPickBtn->setObjectName("clearBtn");
+        roiPickBtn->setFixedHeight(22);
+        roiPickBtn->setFocusPolicy(Qt::NoFocus);
+        roiPickBtn->setToolTip("Choisir une couleur personnalisee pour le ROI");
+        QObject::connect(roiPickBtn, &QPushButton::clicked, this, [this, applyRoiColor]() {
+            QColor cur;
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                cur = aimOverlayCfg_.roiColor;
+            }
+            const QColor chosen = QColorDialog::getColor(cur, this, "Couleur du ROI");
+            if (chosen.isValid()) applyRoiColor(chosen);
+        });
+        roiSwatchRow->addStretch(1);
+        roiSwatchRow->addWidget(roiPickBtn);
+        aimLay->addLayout(roiSwatchRow);
+
+        // Taille du ROI (rayon 80..500 px, défaut = 320 px -> zone 640x640)
+        auto *roiSizeHdr = new QHBoxLayout();
+        auto *roiSizeLbl = new QLabel("Taille du ROI (rayon)", aimSec);
+        roiSizeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
+        auto *roiSizeValLbl = new QLabel(QString("%1 px (%2x%2)")
+                                             .arg(aimOverlayCfg_.roiRadiusPx)
+                                             .arg(aimOverlayCfg_.roiRadiusPx * 2),
+                                         aimSec);
+        roiSizeValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
+        roiSizeHdr->addWidget(roiSizeLbl);
+        roiSizeHdr->addStretch(1);
+        roiSizeHdr->addWidget(roiSizeValLbl);
+        aimLay->addLayout(roiSizeHdr);
+
+        auto *roiSizeSlider = new QSlider(Qt::Horizontal, aimSec);
+        roiSizeSlider->setRange(80, 500);
+        roiSizeSlider->setValue(aimOverlayCfg_.roiRadiusPx);
+        roiSizeSlider->setFocusPolicy(Qt::NoFocus);
+        aimLay->addWidget(roiSizeSlider);
+
+        auto *roiPresetRow = new QHBoxLayout();
+        roiPresetRow->setSpacing(6);
+        auto applyRoiRadius = [this, roiSizeSlider, roiSizeValLbl](int val, bool logIt) {
+            const int clamped = std::clamp(val, 80, 500);
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.roiRadiusPx = clamped;
+            }
+            roiRadiusAtomic_.store(clamped);
+            if (roiSizeSlider->value() != clamped) {
+                roiSizeSlider->blockSignals(true);
+                roiSizeSlider->setValue(clamped);
+                roiSizeSlider->blockSignals(false);
+            }
+            roiSizeValLbl->setText(QString("%1 px (%2x%2)").arg(clamped).arg(clamped * 2));
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            if (logIt) {
+                logMessage(QString("[Aim] Taille ROI : rayon %1 px (zone %2x%2)").arg(clamped).arg(clamped * 2));
+            }
+        };
+        QObject::connect(roiSizeSlider, &QSlider::valueChanged, this, [applyRoiRadius](int val) {
+            applyRoiRadius(val, false);
+        });
+        QObject::connect(roiSizeSlider, &QSlider::sliderReleased, this, [this, roiSizeSlider]() {
+            const int v = roiSizeSlider->value();
+            logMessage(QString("[Aim] Taille ROI : rayon %1 px (zone %2x%2)").arg(v).arg(v * 2));
+        });
+
+        const std::array<std::pair<const char *, int>, 3> roiSizePresets = {{
+            {"160", 160},
+            {"Defaut 320", 320},
+            {"440", 440}
+        }};
+        for (const auto &pr : roiSizePresets) {
+            auto *btn = new QPushButton(pr.first, aimSec);
+            btn->setObjectName("clearBtn");
+            btn->setFocusPolicy(Qt::NoFocus);
+            btn->setCursor(Qt::PointingHandCursor);
+            const int targetR = pr.second;
+            QObject::connect(btn, &QPushButton::clicked, this, [applyRoiRadius, targetR]() {
+                applyRoiRadius(targetR, true);
+            });
+            roiPresetRow->addWidget(btn);
+        }
+        aimLay->addLayout(roiPresetRow);
+
+        sectionsLayout->addWidget(aimSec);
+
+        // ── Section 2 (CoD MW4) : CROSSHAIR CONFIGURATION ──
         auto *crossSec = new CollapsibleSection("CROSSHAIR CONFIGURATION", "#38bdf8", false, codPage);
         auto *crossLay = crossSec->contentLayout();
 
@@ -984,7 +1660,7 @@ public:
 
         sectionsLayout->addWidget(crossSec);
 
-        // ── Section 2 (CoD MW4) : AFFICHAGE (FPS / vitesse cam / couleur / taille / position) ──
+        // ── Section 3 (CoD MW4) : AFFICHAGE (FPS / vitesse cam / couleur / taille / position) ──
         auto *dispSec = new CollapsibleSection("AFFICHAGE", "#f59e0b", false, codPage);
         auto *dispLay = dispSec->contentLayout();
 
@@ -1113,202 +1789,6 @@ public:
         });
 
         sectionsLayout->addWidget(dispSec);
-
-        // ── Section 3 (CoD MW4) : AIM CONFIGURATION ──
-        auto *aimSec = new CollapsibleSection("AIM CONFIGURATION", "#22c55e", false, codPage);
-        auto *aimLay = aimSec->contentLayout();
-
-        aimCheckBox_ = new QCheckBox("Activer l'Aim Assist", aimSec);
-        aimCheckBox_->setChecked(trackingActif_.load());
-        aimCheckBox_->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(aimCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
-            trackingActif_.store(checked);
-            logMessage(QString("[Aim] Aim Assist : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
-        });
-        aimLay->addWidget(aimCheckBox_);
-
-        overlayCheckBox_ = new QCheckBox("Activer l'overlay", aimSec);
-        overlayCheckBox_->setChecked(showOverlays_.load());
-        overlayCheckBox_->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(overlayCheckBox_, &QCheckBox::toggled, this, [this](bool checked) {
-            showOverlays_.store(checked);
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            logMessage(QString("[Aim] Overlay : %1").arg(checked ? "ON" : "OFF"));
-        });
-        aimLay->addWidget(overlayCheckBox_);
-
-        auto *genericBodyCheck = new QCheckBox("Cadre detection personne", aimSec);
-        genericBodyCheck->setChecked(aimOverlayCfg_.showGenericBody);
-        genericBodyCheck->setFocusPolicy(Qt::NoFocus);
-        QObject::connect(genericBodyCheck, &QCheckBox::toggled, this, [this](bool checked) {
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                aimOverlayCfg_.showGenericBody = checked;
-            }
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            logMessage(QString("[Aim] Cadre generique personne : %1").arg(checked ? "ON" : "OFF"));
-        });
-        aimLay->addWidget(genericBodyCheck);
-
-        // Forme du ROI (Carré / Rond — impacte le rendu ET la détection/tracking)
-        auto *roiShapeLbl = new QLabel("Forme du ROI", aimSec);
-        roiShapeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        aimLay->addWidget(roiShapeLbl);
-
-        auto *roiShapeCombo = new QComboBox(aimSec);
-        roiShapeCombo->setFocusPolicy(Qt::NoFocus);
-        roiShapeCombo->addItems({"Carre", "Rond"});
-        roiShapeCombo->setCurrentIndex(aimOverlayCfg_.roiShape);
-        QObject::connect(roiShapeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, roiShapeCombo](int idx) {
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                aimOverlayCfg_.roiShape = idx;
-            }
-            roiShapeAtomic_.store(idx);
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            logMessage(QString("[Aim] Forme ROI : %1").arg(roiShapeCombo->itemText(idx)));
-        });
-        aimLay->addWidget(roiShapeCombo);
-
-        // Couleur du ROI
-        auto *roiColHdr = new QHBoxLayout();
-        auto *roiColLbl = new QLabel("Couleur du ROI", aimSec);
-        roiColLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *roiColPreview = new QLabel(aimSec);
-        roiColPreview->setFixedSize(22, 14);
-        auto updateRoiColorPreview = [roiColPreview](const QColor &c) {
-            roiColPreview->setStyleSheet(
-                QString("background-color: %1; border: 1px solid #cbd5e1; border-radius: 3px;").arg(c.name()));
-        };
-        updateRoiColorPreview(aimOverlayCfg_.roiColor);
-        roiColHdr->addWidget(roiColLbl);
-        roiColHdr->addStretch(1);
-        roiColHdr->addWidget(roiColPreview);
-        aimLay->addLayout(roiColHdr);
-
-        auto *roiSwatchRow = new QHBoxLayout();
-        roiSwatchRow->setSpacing(6);
-        const std::array<QColor, 6> roiPresets = {
-            QColor(0, 217, 72),   // Vert
-            QColor(0, 220, 255),  // Cyan
-            QColor(255, 42, 42),  // Rouge
-            QColor(255, 230, 0),  // Jaune
-            QColor(255, 255, 255),// Blanc
-            QColor(168, 85, 247)  // Violet
-        };
-        auto applyRoiColor = [this, updateRoiColorPreview](const QColor &c) {
-            if (!c.isValid()) return;
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                aimOverlayCfg_.roiColor = c;
-            }
-            updateRoiColorPreview(c);
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            logMessage(QString("[Aim] Couleur ROI : %1").arg(c.name().toUpper()));
-        };
-        for (const QColor &pc : roiPresets) {
-            auto *sw = new QPushButton(aimSec);
-            sw->setFixedSize(22, 22);
-            sw->setFocusPolicy(Qt::NoFocus);
-            sw->setCursor(Qt::PointingHandCursor);
-            sw->setStyleSheet(QString(
-                "QPushButton { background-color: %1; border: 1px solid #475569; border-radius: 4px; }"
-                "QPushButton:hover { border: 2px solid #ffffff; }").arg(pc.name()));
-            QObject::connect(sw, &QPushButton::clicked, this, [applyRoiColor, pc]() {
-                applyRoiColor(pc);
-            });
-            roiSwatchRow->addWidget(sw);
-        }
-        auto *roiPickBtn = new QPushButton("...", aimSec);
-        roiPickBtn->setObjectName("clearBtn");
-        roiPickBtn->setFixedHeight(22);
-        roiPickBtn->setFocusPolicy(Qt::NoFocus);
-        roiPickBtn->setToolTip("Choisir une couleur personnalisee pour le ROI");
-        QObject::connect(roiPickBtn, &QPushButton::clicked, this, [this, applyRoiColor]() {
-            QColor cur;
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                cur = aimOverlayCfg_.roiColor;
-            }
-            const QColor chosen = QColorDialog::getColor(cur, this, "Couleur du ROI");
-            if (chosen.isValid()) applyRoiColor(chosen);
-        });
-        roiSwatchRow->addStretch(1);
-        roiSwatchRow->addWidget(roiPickBtn);
-        aimLay->addLayout(roiSwatchRow);
-
-        // Taille du ROI (rayon 80..500 px, défaut = 320 px -> zone 640x640)
-        auto *roiSizeHdr = new QHBoxLayout();
-        auto *roiSizeLbl = new QLabel("Taille du ROI (rayon)", aimSec);
-        roiSizeLbl->setStyleSheet("color: #9aa4b2; font-size: 11px; font-weight: 600; background: transparent;");
-        auto *roiSizeValLbl = new QLabel(QString("%1 px (%2x%2)")
-                                             .arg(aimOverlayCfg_.roiRadiusPx)
-                                             .arg(aimOverlayCfg_.roiRadiusPx * 2),
-                                         aimSec);
-        roiSizeValLbl->setStyleSheet("color: #e6edf3; font-family: Consolas; font-size: 11px; background: transparent;");
-        roiSizeHdr->addWidget(roiSizeLbl);
-        roiSizeHdr->addStretch(1);
-        roiSizeHdr->addWidget(roiSizeValLbl);
-        aimLay->addLayout(roiSizeHdr);
-
-        auto *roiSizeSlider = new QSlider(Qt::Horizontal, aimSec);
-        roiSizeSlider->setRange(80, 500);
-        roiSizeSlider->setValue(aimOverlayCfg_.roiRadiusPx);
-        roiSizeSlider->setFocusPolicy(Qt::NoFocus);
-        aimLay->addWidget(roiSizeSlider);
-
-        auto *roiPresetRow = new QHBoxLayout();
-        roiPresetRow->setSpacing(6);
-        auto applyRoiRadius = [this, roiSizeSlider, roiSizeValLbl](int val, bool logIt) {
-            const int clamped = std::clamp(val, 80, 500);
-            {
-                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
-                aimOverlayCfg_.roiRadiusPx = clamped;
-            }
-            roiRadiusAtomic_.store(clamped);
-            if (roiSizeSlider->value() != clamped) {
-                roiSizeSlider->blockSignals(true);
-                roiSizeSlider->setValue(clamped);
-                roiSizeSlider->blockSignals(false);
-            }
-            roiSizeValLbl->setText(QString("%1 px (%2x%2)").arg(clamped).arg(clamped * 2));
-            overlayDirty_ = true;
-            dispCv_.notify_one();
-            if (logIt) {
-                logMessage(QString("[Aim] Taille ROI : rayon %1 px (zone %2x%2)").arg(clamped).arg(clamped * 2));
-            }
-        };
-        QObject::connect(roiSizeSlider, &QSlider::valueChanged, this, [applyRoiRadius](int val) {
-            applyRoiRadius(val, false);
-        });
-        QObject::connect(roiSizeSlider, &QSlider::sliderReleased, this, [this, roiSizeSlider]() {
-            const int v = roiSizeSlider->value();
-            logMessage(QString("[Aim] Taille ROI : rayon %1 px (zone %2x%2)").arg(v).arg(v * 2));
-        });
-
-        const std::array<std::pair<const char *, int>, 3> roiSizePresets = {{
-            {"160", 160},
-            {"Defaut 320", 320},
-            {"440", 440}
-        }};
-        for (const auto &pr : roiSizePresets) {
-            auto *btn = new QPushButton(pr.first, aimSec);
-            btn->setObjectName("clearBtn");
-            btn->setFocusPolicy(Qt::NoFocus);
-            btn->setCursor(Qt::PointingHandCursor);
-            const int targetR = pr.second;
-            QObject::connect(btn, &QPushButton::clicked, this, [applyRoiRadius, targetR]() {
-                applyRoiRadius(targetR, true);
-            });
-            roiPresetRow->addWidget(btn);
-        }
-        aimLay->addLayout(roiPresetRow);
-
-        sectionsLayout->addWidget(aimSec);
         sectionsLayout->addStretch(1);
         gameConfigStack_->addWidget(codPage);
 
@@ -1345,6 +1825,9 @@ public:
         gameConfigStack_->setCurrentIndex(initGameIdx);
         QObject::connect(gameCombo_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
             if (idx < 0 || idx >= static_cast<int>(games_.size())) return;
+            if (idx != 0 && testPreviewActive_.load()) {
+                setTestPreviewMode(false);
+            }
             activeGameIdx_.store(idx);
             gameReloadRequested_.store(true);
             if (gameConfigStack_ && idx < gameConfigStack_->count()) {
@@ -1396,12 +1879,12 @@ public:
             if (logView_) logView_->clear();
         });
 
-        // Assemblage fixe (non redimensionnable à la main) : Haut = [Elgato | Configuration], Bas = [Logs]
+        // Assemblage fixe (non redimensionnable à la main) : Haut = [Elgato / Test | Configuration], Bas = [Logs]
         auto *topRowWidget = new QWidget(this);
         auto *topRowLayout = new QHBoxLayout(topRowWidget);
         topRowLayout->setContentsMargins(0, 0, 0, 0);
         topRowLayout->setSpacing(0);
-        topRowLayout->addWidget(viewport_, 1);
+        topRowLayout->addWidget(leftStack_, 1);
         topRowLayout->addWidget(configPanel_, 0);
 
         auto *rootLayout = new QVBoxLayout(this);
@@ -1474,8 +1957,14 @@ protected:
 
         switch (e->key()) {
         case Qt::Key_Q:
-        case Qt::Key_Escape:
             close();
+            break;
+        case Qt::Key_Escape:
+            if (testPreviewActive_.load()) {
+                setTestPreviewMode(false);
+            } else {
+                close();
+            }
             break;
         case Qt::Key_F:
             if (isFullScreen()) {
@@ -1533,12 +2022,14 @@ protected:
             logMessage(QString("[Tracking] Vitesse = %1x").arg(trackingGain_.load(), 0, 'f', 2));
             break;
         case Qt::Key_Right:
-            tagOffsetYPx_.store(std::min(150.0, tagOffsetYPx_.load() + 5.0));
-            logMessage(QString("[Tracking] Offset Y = +%1 px").arg(tagOffsetYPx_.load(), 0, 'f', 0));
+            setTagOffsets(int(std::round(tagOffsetXPx_.load())),
+                          int(std::round(tagOffsetYPx_.load())) + 5,
+                          true);
             break;
         case Qt::Key_Left:
-            tagOffsetYPx_.store(std::max(-50.0, tagOffsetYPx_.load() - 5.0));
-            logMessage(QString("[Tracking] Offset Y = %1 px").arg(tagOffsetYPx_.load(), 0, 'f', 0));
+            setTagOffsets(int(std::round(tagOffsetXPx_.load())),
+                          int(std::round(tagOffsetYPx_.load())) - 5,
+                          true);
             break;
         case Qt::Key_B:
             bodyAsync_ = !bodyAsync_;
@@ -1605,7 +2096,10 @@ private:
             if (c.isValid()) aimOverlayCfg_.roiColor = c;
         }
         trackingGain_.store(std::clamp(s.value("aim/gain", trackingGain_.load()).toDouble(), 0.25, 2.50));
+        tagOffsetXPx_.store(std::clamp(s.value("aim/offsetXPx", tagOffsetXPx_.load()).toDouble(), -100.0, 100.0));
         tagOffsetYPx_.store(std::clamp(s.value("aim/offsetYPx", tagOffsetYPx_.load()).toDouble(), -50.0, 150.0));
+        randomAimEnabled_.store(s.value("aim/randomEnabled", randomAimEnabled_.load()).toBool());
+        randomAimRadiusPx_.store(std::clamp(s.value("aim/randomRadiusPx", randomAimRadiusPx_.load()).toInt(), 4, 60));
 
         // Jeu
         const QString savedGameId = s.value("game/id", "").toString();
@@ -1647,13 +2141,72 @@ private:
         s.setValue("aim/enabled", trackingActif_.load());
         s.setValue("aim/showOverlay", showOverlays_.load());
         s.setValue("aim/gain", trackingGain_.load());
+        s.setValue("aim/offsetXPx", tagOffsetXPx_.load());
         s.setValue("aim/offsetYPx", tagOffsetYPx_.load());
+        s.setValue("aim/randomEnabled", randomAimEnabled_.load());
+        s.setValue("aim/randomRadiusPx", randomAimRadiusPx_.load());
 
         const int gIdx = activeGameIdx_.load();
         if (gIdx >= 0 && gIdx < static_cast<int>(games_.size())) {
             s.setValue("game/id", games_[gIdx].id);
         }
         s.sync();
+    }
+
+    void setTagOffsets(int xPx, int yPx, bool logIt) {
+        const int cx = std::clamp(xPx, -100, 100);
+        const int cy = std::clamp(yPx, -50, 150);
+        tagOffsetXPx_.store(static_cast<double>(cx));
+        tagOffsetYPx_.store(static_cast<double>(cy));
+        if (offsetXSlider_ && offsetXSlider_->value() != cx) {
+            offsetXSlider_->blockSignals(true);
+            offsetXSlider_->setValue(cx);
+            offsetXSlider_->blockSignals(false);
+        }
+        if (offsetYSlider_ && offsetYSlider_->value() != cy) {
+            offsetYSlider_->blockSignals(true);
+            offsetYSlider_->setValue(cy);
+            offsetYSlider_->blockSignals(false);
+        }
+        if (offsetXValLbl_) {
+            offsetXValLbl_->setText(QString("%1%2 px").arg(cx >= 0 ? "+" : "").arg(cx));
+        }
+        if (offsetYValLbl_) {
+            offsetYValLbl_->setText(QString("%1%2 px").arg(cy >= 0 ? "+" : "").arg(cy));
+        }
+        if (aimPreview_) {
+            aimPreview_->setOffset(cx, cy);
+        }
+        if (logIt) {
+            logMessage(QString("[Aim] Accroche : X=%1%2 px, Y=%3%4 px")
+                           .arg(cx >= 0 ? "+" : "").arg(cx)
+                           .arg(cy >= 0 ? "+" : "").arg(cy));
+        }
+    }
+
+    void setTestPreviewMode(bool enabled) {
+        testPreviewActive_.store(enabled);
+        if (leftStack_) {
+            leftStack_->setCurrentIndex(enabled ? 1 : 0);
+        }
+        if (testPreviewBtn_) {
+            if (testPreviewBtn_->isChecked() != enabled) {
+                testPreviewBtn_->blockSignals(true);
+                testPreviewBtn_->setChecked(enabled);
+                testPreviewBtn_->blockSignals(false);
+            }
+            testPreviewBtn_->setText(enabled ? "Retour a la fenetre de jeu" : "Image de test d'accroche");
+        }
+        if (enabled && aimPreview_) {
+            aimPreview_->setOffset(int(std::round(tagOffsetXPx_.load())), int(std::round(tagOffsetYPx_.load())));
+            aimPreview_->setRandomZone(randomAimEnabled_.load(), randomAimRadiusPx_.load());
+            aimPreview_->update();
+        } else {
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+        }
+        logMessage(enabled ? "[Aim] Mode image de test d'accroche ACTIVE"
+                           : "[Aim] Retour a la fenetre de jeu");
     }
 
     void applyViewProfile(int profile) {
@@ -1975,7 +2528,7 @@ private:
                 }
             }
 
-            if (!needRedraw) continue;
+            if (!needRedraw || testPreviewActive_.load()) continue;
 
             // Construit les lignes GPU (ROI carré/rond + boîtes + cibles) et les badges ALLY / ENEMY si activés
             lineVerts.clear();
@@ -2022,17 +2575,27 @@ private:
                     overlayLabels.push_back({static_cast<float>(t.x), static_cast<float>(t.y), 1});
                 }
                 for (const auto &c : ciblesRecues_) {
+                    if (randomAimEnabled_.load()) {
+                        const double rrPx = static_cast<double>(std::clamp(randomAimRadiusPx_.load(), 4, 60));
+                        addCircleLines(lineVerts, c.x, c.y, rrPx, vidW, vidH, 1.0f, 0.30f, 0.25f, 0.90f, 36);
+                    }
                     addCircleLines(lineVerts, c.x, c.y, 8.0, vidW, vidH, 0.0f, 1.0f, 0.0f, 1.0f);
-                    // Ligne de visée du centre vers la cible (comme test_model_on_elgato.py)
+                    // Ligne de visée du centre vers la cible (ou vers le point oscillant si actif)
+                    const double lineTx = hasPredRecu_ ? predXRecu_ : c.x;
+                    const double lineTy = hasPredRecu_ ? predYRecu_ : c.y;
                     const float x0 = 0.0f;
                     const float y0 = 0.0f;
-                    const float x1 = (2.0f * float(c.x) / float(vidW)) - 1.0f;
-                    const float y1 = 1.0f - (2.0f * float(c.y) / float(vidH));
+                    const float x1 = (2.0f * float(lineTx) / float(vidW)) - 1.0f;
+                    const float y1 = 1.0f - (2.0f * float(lineTy) / float(vidH));
                     lineVerts.push_back({x0, y0, 0.0f, 1.0f, 0.0f, 0.75f});
                     lineVerts.push_back({x1, y1, 0.0f, 1.0f, 0.0f, 0.75f});
                 }
                 if (hasPredRecu_) {
-                    addCircleLines(lineVerts, predXRecu_, predYRecu_, 5.0, vidW, vidH, 0.0f, 1.0f, 1.0f, 1.0f);
+                    if (randomAimEnabled_.load()) {
+                        addFilledDot(lineVerts, predXRecu_, predYRecu_, 4.5, vidW, vidH, 1.0f, 0.18f, 0.18f, 1.0f);
+                    } else {
+                        addCircleLines(lineVerts, predXRecu_, predYRecu_, 5.0, vidW, vidH, 0.0f, 1.0f, 1.0f, 1.0f);
+                    }
                 }
             }
 
@@ -2390,6 +2953,8 @@ private:
         double smoothRx = 0.0;
         double smoothRy = 0.0;
         bool testRotateWasActive = false;
+        SmoothDiskOscillator randOsc;
+        auto lastRandTime = std::chrono::steady_clock::now();
 
         auto getTestRotate = [&]() -> std::pair<bool, double> {
             const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2408,7 +2973,7 @@ private:
                     std::unique_lock<std::mutex> lk(bodyMtx);
                     bodyCv.wait(lk, [&]() { return !bodyBusy; });
                 }
-                loadGameModels(activeGameIdx_.load(), true);
+                loadGameModels(activeGameIdx_.load(), false);
                 heldEnemyTags.clear();
                 heldAllyTags.clear();
                 hasPrevCible = false;
@@ -2787,14 +3352,15 @@ private:
             Cible bestCible{0.0, 0.0, false};
             std::vector<Cible> cibles;
 
+            const double offsetXPx = tagOffsetXPx_.load();
             const double offsetYPx = tagOffsetYPx_.load();
             for (const auto &h : heldEnemyTags) {
                 const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.lastSeen).count();
                 if (ageMs > kTrackHoldMs) continue;
 
-                const double tx = h.rect.x + h.rect.width * 0.5;
+                const double tx = h.rect.x + h.rect.width * 0.5 + offsetXPx;
                 const double ty = h.rect.y + h.rect.height + offsetYPx;
-                if (!isInsideRoi(tx, h.rect.y + h.rect.height * 0.5)) continue;
+                if (!isInsideRoi(h.rect.x + h.rect.width * 0.5, h.rect.y + h.rect.height * 0.5)) continue;
 
                 const double dx = tx - cx0;
                 const double dy = ty - cy0;
@@ -2850,6 +3416,16 @@ private:
 
                 predX = bestCible.x + vx * kDeltaT;
                 predY = bestCible.y + vy * kDeltaT;
+                if (randomAimEnabled_.load()) {
+                    const double dtRand = std::chrono::duration<double>(nowFf - lastRandTime).count();
+                    lastRandTime = nowFf;
+                    randOsc.step(dtRand, static_cast<double>(std::clamp(randomAimRadiusPx_.load(), 4, 60)));
+                    predX += randOsc.curX;
+                    predY += randOsc.curY;
+                } else {
+                    randOsc.reset();
+                    lastRandTime = nowFf;
+                }
                 hasPred = true;
 
                 errDx = predX - cx0;
@@ -2860,6 +3436,8 @@ private:
                 hasPrevCible = false;
                 vx = 0.0;
                 vy = 0.0;
+                randOsc.reset();
+                lastRandTime = std::chrono::steady_clock::now();
             }
 
             if (found && trackingActif_.load()) {
@@ -2960,18 +3538,26 @@ private:
     int titanIndex_ = 0;
     int gpuIndex_ = -1;
 
-    // Widgets IHM (Gauche: Elgato D3D11 | Droite: Configuration fixe | Bas: Logs fixe)
+    // Widgets IHM (Gauche: Elgato D3D11 / Image de test | Droite: Configuration fixe | Bas: Logs fixe)
+    QStackedWidget *leftStack_ = nullptr;
     VideoViewport *viewport_ = nullptr;
+    AimTestPreviewWidget *aimPreview_ = nullptr;
     QFrame *configPanel_ = nullptr;
     QFrame *logPanel_ = nullptr;
     QStackedWidget *gameConfigStack_ = nullptr;
     QCheckBox *aimCheckBox_ = nullptr;
     QCheckBox *overlayCheckBox_ = nullptr;
+    QSlider *offsetXSlider_ = nullptr;
+    QSlider *offsetYSlider_ = nullptr;
+    QLabel *offsetXValLbl_ = nullptr;
+    QLabel *offsetYValLbl_ = nullptr;
+    QPushButton *testPreviewBtn_ = nullptr;
     QComboBox *captureCombo_ = nullptr;
     QComboBox *gameCombo_ = nullptr;
     QLabel *t2StatusLbl_ = nullptr;
     QLabel *capStatusLbl_ = nullptr;
     QPlainTextEdit *logView_ = nullptr;
+    std::atomic<bool> testPreviewActive_{false};
     int lastUiT2State_ = -1;
     int lastWindowedProfile_ = 1;
     QString lastUiCapKey_;
@@ -3037,7 +3623,10 @@ private:
     std::atomic<bool> roiActif_{false}; // FULL par défaut : échelle 1:1 avec l'entraînement de best.onnx (Z pour ROI 640)
     std::atomic<bool> trackingActif_{true}; // Tracking tag ENEMY -> Titan Two (touche G pour ON/OFF)
     std::atomic<double> trackingGain_{1.0}; // Multiplicateur vitesse en direct (Flèche Haut/Bas ou +/-)
+    std::atomic<double> tagOffsetXPx_{kTagAimOffsetXPx}; // Décalage horizontal par rapport au centre du tag en pixels
     std::atomic<double> tagOffsetYPx_{kTagAimOffsetPx}; // Décalage sous le bas du tag en pixels (Flèche Gauche/Droite)
+    std::atomic<bool> randomAimEnabled_{false};         // Mode tir aléatoire (oscillation fluide dans un rond)
+    std::atomic<int> randomAimRadiusPx_{kDefaultRandRadPx}; // Rayon du rond aléatoire en pixels (4..60 px)
     std::atomic<bool> bodyAsync_{false}; // SEQ par défaut : évite la sérialisation Stream 0 entre 2 threads CUDA
     std::atomic<int64_t> testRotateUntilMs_{0}; // Fin du test rotation droite touche T (steady_clock ms)
 

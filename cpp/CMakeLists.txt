@@ -21,6 +21,7 @@ set(TAG_MODEL  "${ROOT_DIR}/runs/detect/train-2/weights/best.onnx" CACHE FILEPAT
 
 add_executable(VectorAim
     src/main.cpp
+    src/cod_test_image.hpp
     src/d3d11_renderer.hpp
     src/elgato_mf.hpp
     src/model_crypto.hpp
