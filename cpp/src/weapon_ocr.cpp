@@ -30,7 +30,7 @@ void WeaponOcr::offer(const cv::Mat &frame) {
     if (roi.width < 8 || roi.height < 8) return;
     frame(roi).copyTo(crop_);
     const cv::Rect counter = cv::Rect(frame.cols * std::max(0, x_ - 10) / 1920, frame.rows * std::max(0, y_ - 45) / 1080,
-                                      frame.cols * 80 / 1920, frame.rows * 45 / 1080) &
+                                      frame.cols * 120 / 1920, frame.rows * 45 / 1080) &
                              cv::Rect(0, 0, frame.cols, frame.rows);
     if (counter.width >= 8 && counter.height >= 8) frame(counter).copyTo(ammo_);
     stamp_ = now;
@@ -168,21 +168,34 @@ int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
     cv::Mat hat, bin;
     const int k = std::max(3, static_cast<int>(15 * scale) | 1);
     cv::morphologyEx(crop, hat, cv::MORPH_TOPHAT, cv::getStructuringElement(cv::MORPH_RECT, {k, k}));
+    // Le compteur suit les mouvements de l'arme et peut déborder à droite de sa case habituelle : la marge
+    // ajoutée ne sert qu'à le compléter, le contraste se mesure sur la case habituelle.
+    const int usual = std::min(hat.cols, static_cast<int>(80 * scale));
     double strongest = 0.0;
-    cv::minMaxLoc(hat, nullptr, &strongest);
+    cv::minMaxLoc(hat.colRange(0, usual), nullptr, &strongest);
     if (strongest < 20.0) return -1;
     // Deux seuils : le strict écarte les zéros de tête très pâles, le souple rattrape les fonds clairs
     cv::Mat labels, stats, centroids;
     for (const double ratio : {0.55, 0.4}) {
         cv::threshold(hat, bin, strongest * ratio, 255, cv::THRESH_BINARY);
         const int n = cv::connectedComponentsWithStats(bin, labels, stats, centroids);
-        cv::Mat clean = cv::Mat::zeros(bin.size(), CV_8U);
-        cv::Rect box;
+        std::vector<std::pair<cv::Rect, int>> glyphs; // rectangle, étiquette
         for (int i = 1; i < n; ++i) {
             const cv::Rect r(stats.at<int>(i, cv::CC_STAT_LEFT), stats.at<int>(i, cv::CC_STAT_TOP),
                              stats.at<int>(i, cv::CC_STAT_WIDTH), stats.at<int>(i, cv::CC_STAT_HEIGHT));
             if (r.height < 22 * scale || r.width > 30 * scale) continue; // seuls les chiffres sont aussi hauts
-            clean.setTo(255, labels == i);
+            glyphs.push_back({r, i});
+        }
+        std::sort(glyphs.begin(), glyphs.end(), [](const auto &a, const auto &b) { return a.first.x < b.first.x; });
+        cv::Mat clean = cv::Mat::zeros(bin.size(), CV_8U);
+        cv::Rect box;
+        for (const auto &[r, label] : glyphs) {
+            // Un grand espace après le nombre annonce la réserve ; hors de la case habituelle, seul un
+            // chiffre collé au précédent compte
+            const bool apart = !box.empty() && r.x - (box.x + box.width) > 11 * scale;
+            if (apart && box.x + box.width >= usual / 2) break;
+            if (r.x >= usual && (box.empty() || apart)) break;
+            clean.setTo(255, labels == label);
             box = box.empty() ? r : (box | r);
         }
         if (box.empty()) continue;

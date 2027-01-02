@@ -49,12 +49,12 @@ public:
         chrono_.start();
     }
 
-    void setEtat(const QString &texte) {
+    void setEtat(const QString &texte, bool premiereCompilation) {
         if (!texte.isEmpty()) etat_->setText(texte);
         const qint64 secondes = chrono_.elapsed() / 1000;
         QString aide = QString("%1 s").arg(secondes);
-        if (secondes >= 8) {
-            aide += " - préparation du moteur GPU, plus longue au premier lancement";
+        if (premiereCompilation) {
+            aide += " - première installation, environ 3 minutes (une seule fois). Ne fermez pas l'application.";
         }
         aide_->setText(aide);
     }

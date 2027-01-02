@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -47,6 +48,12 @@ public:
     int classeTagAllie = -1;    // classe 0 sur best.onnx = tag allié
     int classeTagEnnemi = 1;    // classe 1 sur best.onnx = tag ennemi
 
+    // Passe à vrai dès qu'un modèle n'a pas encore de moteur GPU en cache (compilation de plusieurs minutes)
+    static std::atomic<bool> &compilationNecessaire() {
+        static std::atomic<bool> necessaire{false};
+        return necessaire;
+    }
+
     explicit Yolo(const std::string &modele, int tailleEntree = 640)
         : taille(tailleEntree), nomModele_(modele) {
 #ifdef HAVE_ONNXRUNTIME
@@ -80,6 +87,11 @@ public:
             const auto date = std::filesystem::last_write_time(fichier, ec).time_since_epoch().count();
             cachePath /= fichier.stem().string() + "_" + std::to_string(octets) + "_" + std::to_string(date);
             std::filesystem::create_directories(cachePath, ec);
+            bool dejaCompile = false;
+            for (std::filesystem::directory_iterator it(cachePath, ec), fin; !ec && it != fin; it.increment(ec)) {
+                if (it->path().extension() == ".engine") dejaCompile = true;
+            }
+            if (!dejaCompile) compilationNecessaire() = true;
             const std::string cacheDir = cachePath.string();
 
             const OrtApi &api = Ort::GetApi();

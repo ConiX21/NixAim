@@ -103,8 +103,23 @@ public:
         // « RELOAD »
         reloadBox_ = new QWidget(this);
         auto *reloadLay = box(reloadBox_);
-        slider("Seuil", " % du chargeur", 5, 80, cfg_.reloadPct, reloadLay);
-        auto *autoRel = check("Auto reload (Titan Two)", cfg_.autoReload, reloadLay);
+        auto *reloadHint = new QLabel("Seuil et rechargement automatique : onglet Armes.", reloadBox_);
+        reloadHint->setObjectName("muted");
+        reloadHint->setWordWrap(true);
+        reloadLay->addWidget(reloadHint);
+
+        // « Rechargement » : se range avec les armes, mais dépend de l'interrupteur de l'alerte RELOAD
+        autoReloadBox_ = new QWidget(this);
+        auto *autoLay = box(autoReloadBox_);
+        autoReloadOffHint_ = new QLabel("Activez l'alerte RELOAD (onglet Affichage) pour utiliser ces réglages.", autoReloadBox_);
+        autoReloadOffHint_->setObjectName("muted");
+        autoReloadOffHint_->setWordWrap(true);
+        autoLay->addWidget(autoReloadOffHint_);
+        autoReloadControls_ = new QWidget(autoReloadBox_);
+        auto *controlsLay = box(autoReloadControls_);
+        autoLay->addWidget(autoReloadControls_);
+        slider("Seuil", " % du chargeur", 5, 80, cfg_.reloadPct, controlsLay);
+        auto *autoRel = check("Auto reload (Titan Two)", cfg_.autoReload, controlsLay);
         autoRel->setToolTip("Envoie automatiquement un appui court sur Recharger (Carré / X) au script GPC dès que le seuil est atteint.");
         connect(autoRel, &QCheckBox::toggled, this, [this](bool v) { cfg_.autoReload = v; apply(); });
         slider("Taille", " px", 16, 96, cfg_.reloadSize, reloadLay);
@@ -147,7 +162,6 @@ public:
         });
         auto *forget = button("Oublier les tailles de chargeur", nullptr);
         forget->setToolTip("À utiliser si le RELOAD se déclenche au mauvais moment.");
-        reloadLay->addWidget(forget);
         connect(forget, &QPushButton::clicked, this, [forgetMags = std::move(forgetMags)]() { forgetMags(); });
         reloadSwitch_ = titleSwitch(cfg_.reload);
         connect(reloadSwitch_, &QCheckBox::toggled, this, [this](bool v) {
@@ -198,6 +212,8 @@ public:
             apply();
         });
 
+        zoneLay->addWidget(forget);
+
         auto *timer = new QTimer(this);
         connect(timer, &QTimer::timeout, this,
                 [seen, readName = std::move(readName), readAmmo = std::move(readAmmo)]() {
@@ -217,12 +233,15 @@ public:
     QWidget *messageBox() const { return messageBox_; }
     QWidget *messageSwitch() const { return messageSwitch_; }
     QWidget *reloadBox() const { return reloadBox_; }
+    QWidget *autoReloadBox() const { return autoReloadBox_; }
     QWidget *reloadSwitch() const { return reloadSwitch_; }
 
     // Les réglages d'une fonction désactivée sont masqués ; à appeler une fois les blocs placés dans leurs cartes
     void refreshVisibility() {
         messageBox_->setVisible(cfg_.enabled);
         reloadBox_->setVisible(cfg_.reload);
+        autoReloadControls_->setEnabled(cfg_.reload);
+        autoReloadOffHint_->setVisible(!cfg_.reload);
         rhythmBox_->setVisible(cfg_.reloadBlink);
         soundBox_->setVisible(cfg_.reloadSound);
     }
@@ -360,4 +379,6 @@ private:
     NoticeConfig cfg_;
     QWidget *zoneBox_ = nullptr, *messageBox_ = nullptr, *reloadBox_ = nullptr, *rhythmBox_ = nullptr, *soundBox_ = nullptr;
     QCheckBox *messageSwitch_ = nullptr, *reloadSwitch_ = nullptr;
+    QWidget *autoReloadBox_ = nullptr, *autoReloadControls_ = nullptr;
+    QLabel *autoReloadOffHint_ = nullptr;
 };

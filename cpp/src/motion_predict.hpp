@@ -55,6 +55,33 @@ public:
         return {x, y};
     }
 
+    // Vitesse moyenne de la vue (px/s) visible à l'écran à l'instant `now` (issue des commandes d'il y a `latencySec`)
+    std::pair<double, double> cameraVelocityAt(Clock::time_point now, double latencySec) const {
+        if (!ready() || history_.empty()) return {0.0, 0.0};
+        constexpr double kWinSec = 0.035;
+        const double winOld = std::max(0.0, latencySec) + kWinSec;
+        const double winNew = std::max(0.0, latencySec);
+        double dx = 0.0, dy = 0.0;
+        double covered = 0.0;
+        for (size_t i = 0; i < history_.size(); ++i) {
+            const Clock::time_point end = i + 1 < history_.size() ? history_[i + 1].t : now;
+            const double ageStart = std::chrono::duration<double>(now - history_[i].t).count();
+            const double ageEnd = std::chrono::duration<double>(now - end).count();
+            const double segOld = std::min(winOld, ageStart);
+            const double segNew = std::max(winNew, ageEnd);
+            if (segOld <= segNew) continue;
+            const double dt = segOld - segNew;
+            covered += dt;
+            const double mag = std::hypot(history_[i].rx, history_[i].ry);
+            if (mag <= 0.0) continue;
+            const double moved = speed(mag) * dt;
+            dx += moved * history_[i].rx / mag;
+            dy += moved * history_[i].ry / mag;
+        }
+        if (covered <= 1e-4) return {0.0, 0.0};
+        return {dx / covered, dy / covered};
+    }
+
 private:
     struct Command {
         Clock::time_point t;
