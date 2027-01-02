@@ -26,6 +26,22 @@ constexpr uint16_t kVendorId  = 0x2508;
 constexpr uint16_t kProductId = 0x0032;
 constexpr int kMaxValues      = 12;
 
+// La 6e valeur (indice 5) regroupe tous les états oui/non : un poids par état, additionnés.
+// nixaim_tracking.gpc les retire du plus grand au plus petit : les deux fichiers vont ensemble.
+constexpr int kIndexEtats = 5;
+enum Etat : int {
+    kTirRapide   = 1,
+    kTirAuto     = 2,
+    kRecharger   = 4,
+    kCouteau     = 8,   // couteau, que L2 soit tenu ou non
+    kCouteauVisee = 16, // couteau seulement si L2 est tenu
+    kDuel        = 32,  // un ennemi est vu
+    kAccroupi    = 64,
+    kAllonge     = 128,
+    kPresqueVide = 256, // chargeur presque vide (ou illisible) : changement d'arme
+    kPing        = 512, // marquer l'ennemi sous le viseur (courte impulsion)
+};
+
 inline double clampStick(double v) {
     return std::max(-100.0, std::min(100.0, v));
 }
@@ -39,7 +55,9 @@ inline std::array<uint8_t, 65> buildPacket(const std::vector<double> &values) {
     pkt[4] = 0;
 
     for (int i = 0; i < kMaxValues; ++i) {
-        const double v = (i < static_cast<int>(values.size())) ? clampStick(values[i]) : 0.0;
+        // Les sticks et pourcentages sont bornés à ±100 ; le mot d'états est un entier, laissé tel quel
+        const double brut = (i < static_cast<int>(values.size())) ? values[i] : 0.0;
+        const double v = (i == kIndexEtats) ? brut : clampStick(brut);
         const int32_t fixed = static_cast<int32_t>(v * 65536.0);
         const uint32_t u = static_cast<uint32_t>(fixed);
         const int base = 5 + i * 4;

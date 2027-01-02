@@ -56,6 +56,8 @@
 #include "titan_hid.hpp"
 #include "favorites.hpp"
 #include "cursor_hide.hpp"
+#include "temoins.hpp"
+#include "etat_panel.hpp"
 #include "splash.hpp"
 #include "yolo.hpp"
 #ifdef _WIN32
@@ -1472,9 +1474,9 @@ public:
 
         auto *keysLay = ui::card("Raccourcis clavier", systemLay);
         auto *keysLbl = new QLabel(
-            "Ctrl+S : sauver mes meilleurs réglages\n1 à 4 : profils de vue\nF : plein écran\nH : afficher / masquer le HUD\nR : cadres de détection\n"
+            "Ctrl+S : sauver mes meilleurs réglages\n1 à 4 : profils de vue (4 = plein écran)\nH : afficher / masquer le HUD\nR : cadres de détection\n"
             "G : aide à la visée\nV : VSync\nZ : zone 640 / image entière\nHaut / Bas (+ / -) : vitesse\n"
-            "Gauche / Droite : point visé plus haut / plus bas\nB : détection des corps en parallèle\n"
+            "Gauche / Droite : point visé plus haut / plus bas\n"
             "T : test de rotation (2 s)\nQ ou Échap : quitter",
             keysLay->parentWidget());
         keysLbl->setObjectName("muted");
@@ -1489,6 +1491,7 @@ public:
         QVBoxLayout *weaponTab = codTabs->add("Armes");
         QVBoxLayout *screenTab = codTabs->add("Affichage");
         QVBoxLayout *systemTab = codTabs->add("Système");
+        QVBoxLayout *etatTab = codTabs->add("État");
         systemTab->addWidget(systemBox);
         systemTab->addStretch(1);
         QWidget *aimSec = aimTab->parentWidget();
@@ -2379,6 +2382,117 @@ public:
             logMessage(QString("[Aim] Auto-strafe en duel : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
         });
 
+        // Carte : posture en duel (accroupi ou dropshot pendant le tir)
+        auto *poseLay = ui::card("Posture en duel", aimTab);
+        auto *poseCombo = new QComboBox(aimSec);
+        poseCombo->setFocusPolicy(Qt::NoFocus);
+        poseCombo->addItems({"Désactivé", "S'accroupir (crouch-shot)", "S'allonger (dropshot)"});
+        poseCombo->setCurrentIndex(duelPose_.load());
+        poseCombo->setToolTip("Quand tu tires sur un ennemi vu : appui court ou long sur Rond / B, puis Croix / A pour te relever à la fin du duel.\nSi tu appuies toi-même sur Rond ou Croix, tu reprends la main.");
+        poseLay->addWidget(poseCombo);
+        // Distance du dropshot, mesurée par la taille de l'ennemi à l'écran : ni trop loin, ni trop près
+        const auto addDropSlider = [this, poseLay, aimSec](std::atomic<int> &valeur, int mini, int maxi,
+                                                           std::function<QString(int)> texte) {
+            auto *lbl = new QLabel(texte(valeur.load()), aimSec);
+            lbl->setObjectName("muted");
+            lbl->setWordWrap(true);
+            poseLay->addWidget(lbl);
+            auto *slider = new QSlider(Qt::Horizontal, aimSec);
+            slider->setRange(mini / 5, maxi / 5); // pas de 5 %
+            slider->setValue(valeur.load() / 5);
+            slider->setFocusPolicy(Qt::NoFocus);
+            slider->setEnabled(duelPose_.load() == 2);
+            poseLay->addWidget(slider);
+            QObject::connect(slider, &QSlider::valueChanged, this, [this, slider, lbl, texte, &valeur](int v) {
+                valeur.store(v * 5);
+                lbl->setText(texte(v * 5));
+                if (!slider->isSliderDown()) saveSettings();
+            });
+            QObject::connect(slider, &QSlider::sliderReleased, this, [this]() { saveSettings(); });
+            return slider;
+        };
+        auto *dropFar = addDropSlider(dropMinPct_, 0, 70, [](int pct) {
+            return pct == 0 ? QString("Trop loin : aucune limite")
+                            : QString("Trop loin : ennemi de moins de %1 % de l'écran").arg(pct);
+        });
+        auto *dropNear = addDropSlider(dropMaxPct_, 20, 100, [](int pct) {
+            return pct >= 100 ? QString("Trop près : aucune limite")
+                              : QString("Trop près : ennemi de plus de %1 % de l'écran").arg(pct);
+        });
+        // La limite « trop près » reste au-dessus de la limite « trop loin »
+        QObject::connect(dropFar, &QSlider::valueChanged, this, [dropNear](int v) {
+            if (dropNear->value() < v + 2) dropNear->setValue(v + 2);
+        });
+        QObject::connect(dropNear, &QSlider::valueChanged, this, [dropFar](int v) {
+            if (dropFar->value() > v - 2) dropFar->setValue(v - 2);
+        });
+        QObject::connect(poseCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, poseCombo, dropFar, dropNear](int v) {
+            duelPose_.store(v);
+            dropFar->setEnabled(v == 2);
+            dropNear->setEnabled(v == 2);
+            saveSettings();
+            logMessage(QString("[Aim] Posture en duel : %1").arg(poseCombo->currentText()));
+        });
+
+        // Carte : ping automatique de l'ennemi sous le viseur
+        auto *pingCheck = new ToggleSwitch("", aimSec);
+        pingCheck->setAccessibleName("Ping ennemi auto");
+        pingCheck->setChecked(autoPing_.load());
+        pingCheck->setFocusPolicy(Qt::NoFocus);
+        pingCheck->setToolTip("Ennemi vu et viseur dessus : un appui sur la flèche Haut (ping).\nLe jeu pose la marque à l'endroit visé.");
+        auto *pingLay = ui::card("Ping ennemi auto", aimTab, pingCheck);
+        auto *pingLbl = new QLabel(QString("Délai entre deux pings : %1 s").arg(pingDelai_.load()), aimSec);
+        pingLbl->setObjectName("muted");
+        pingLay->addWidget(pingLbl);
+        auto *pingSlider = new QSlider(Qt::Horizontal, aimSec);
+        pingSlider->setRange(2, 10);
+        pingSlider->setValue(pingDelai_.load());
+        pingSlider->setFocusPolicy(Qt::NoFocus);
+        pingSlider->setEnabled(autoPing_.load());
+        pingLay->addWidget(pingSlider);
+        QObject::connect(pingSlider, &QSlider::valueChanged, this, [this, pingSlider, pingLbl](int v) {
+            pingDelai_.store(v);
+            pingLbl->setText(QString("Délai entre deux pings : %1 s").arg(v));
+            if (!pingSlider->isSliderDown()) saveSettings();
+        });
+        QObject::connect(pingSlider, &QSlider::sliderReleased, this, [this]() { saveSettings(); });
+        QObject::connect(pingCheck, &QCheckBox::toggled, this, [this, pingSlider](bool checked) {
+            autoPing_.store(checked);
+            pingSlider->setEnabled(checked);
+            saveSettings();
+            logMessage(QString("[Aim] Ping ennemi auto : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
+        });
+
+        // Carte : verrouillage collant, la cible accrochée garde la priorité sur les autres
+        auto *stickyCheck = new ToggleSwitch("", aimSec);
+        stickyCheck->setAccessibleName("Verrouillage collant");
+        stickyCheck->setChecked(stickyLock_.load());
+        stickyCheck->setFocusPolicy(Qt::NoFocus);
+        stickyCheck->setToolTip("La cible accrochée reste prioritaire tant qu'elle est visible : le viseur ne saute pas quand deux ennemis se croisent.");
+        auto *stickyLay = ui::card("Verrouillage collant", aimTab, stickyCheck);
+        auto *stickyLbl = new QLabel(QString("Force : %1 %").arg(stickyForce_.load()), aimSec);
+        stickyLbl->setObjectName("muted");
+        stickyLay->addWidget(stickyLbl);
+        auto *stickySlider = new QSlider(Qt::Horizontal, aimSec);
+        stickySlider->setRange(20, 90);
+        stickySlider->setValue(stickyForce_.load());
+        stickySlider->setFocusPolicy(Qt::NoFocus);
+        stickySlider->setToolTip("Plus c'est fort, plus un autre ennemi doit être près du viseur pour prendre la place.");
+        stickySlider->setEnabled(stickyLock_.load());
+        stickyLay->addWidget(stickySlider);
+        QObject::connect(stickySlider, &QSlider::valueChanged, this, [this, stickySlider, stickyLbl](int v) {
+            stickyForce_.store(v);
+            stickyLbl->setText(QString("Force : %1 %").arg(v));
+            if (!stickySlider->isSliderDown()) saveSettings();
+        });
+        QObject::connect(stickySlider, &QSlider::sliderReleased, this, [this]() { saveSettings(); });
+        QObject::connect(stickyCheck, &QCheckBox::toggled, this, [this, stickySlider](bool checked) {
+            stickyLock_.store(checked);
+            stickySlider->setEnabled(checked);
+            saveSettings();
+            logMessage(QString("[Aim] Verrouillage collant : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
+        });
+
         // ─── Onglet Armes ───
         auto *weaponLay = ui::card("Arme en main", weaponTab);
         QWidget *weaponSec = weaponTab->parentWidget();
@@ -2831,6 +2945,74 @@ public:
         ui::card("Style des messages", screenTab)->addWidget(noticePanel);
         ui::card("Message d'arme", screenTab, noticePanel->messageSwitch())->addWidget(noticePanel->messageBox());
         ui::card("Alerte RELOAD", screenTab, noticePanel->reloadSwitch())->addWidget(noticePanel->reloadBox());
+
+        auto *temoinsCheck = new ToggleSwitch("", this);
+        temoinsCheck->setAccessibleName("Témoins des fonctions");
+        temoinsCheck->setChecked(temoinsOn_);
+        temoinsCheck->setFocusPolicy(Qt::NoFocus);
+        auto *temoinsLay = ui::card("Témoins des fonctions", screenTab, temoinsCheck);
+        auto *temoinsPos = new QComboBox(this);
+        temoinsPos->setFocusPolicy(Qt::NoFocus);
+        temoinsPos->addItems({"Haut-Gauche", "Haut-Centre", "Haut-Droite", "Bas-Gauche", "Bas-Centre", "Bas-Droite"});
+        temoinsPos->setCurrentIndex(temoinsPosition_.load());
+        temoinsLay->addWidget(temoinsPos);
+        auto *temoinsAide = new QLabel("Légende des pictogrammes : onglet État.", this);
+        temoinsAide->setObjectName("muted");
+        temoinsAide->setWordWrap(true);
+        temoinsLay->addWidget(temoinsAide);
+        QObject::connect(temoinsCheck, &QCheckBox::toggled, this, [this](bool v) {
+            temoinsOn_ = v;
+            saveSettings();
+        });
+        QObject::connect(temoinsPos, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int v) {
+            temoinsPosition_.store(v);
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+            saveSettings();
+        });
+        auto *temoinsTimer = new QTimer(this);
+        QObject::connect(temoinsTimer, &QTimer::timeout, this, [this]() { refreshTemoins(); });
+        temoinsTimer->start(50);
+
+        // ─── Onglet État : lecture rapide de toutes les options ───
+        const auto oui = [](bool v) { return v ? QString("oui") : QString(); };
+        const auto couleurTemoins = [this]() { return noticeCfg_.color; };
+        new etat::Carte("Automatismes", etatTab, {
+            {temoins::TirAuto, "Tir auto (arme en main)", [this, oui] { return oui(autoFire_.load()); }},
+            {temoins::Couteau, "Couteau auto", [this] {
+                 if (!autoMeleeEnabled_.load()) return QString();
+                 return autoMeleeRequireAds_.load() ? QString("avec L2") : QString("oui"); }},
+            {temoins::Recharge, "Rechargement auto", [this] {
+                 return noticeCfg_.reload && noticeCfg_.autoReload ? QString("à %1 %").arg(noticeCfg_.reloadPct) : QString(); }},
+            {temoins::Strafe, "Strafe en duel", [this] {
+                 return autoStrafe_.load() ? QString("%1 %").arg(strafeForce_.load()) : QString(); }},
+            {temoins::Changement, "Changement d'arme", [this] {
+                 return autoSwitch_.load() ? QString("≤ %1 balles").arg(switchAmmo_.load()) : QString(); }},
+            {temoins::Posture, "Posture en duel", [this] {
+                 const int pose = duelPose_.load();
+                 return pose == 2 ? QString("Dropshot") : pose == 1 ? QString("Accroupi") : QString(); }},
+            {temoins::Ping, "Ping ennemi", [this] {
+                 return autoPing_.load() ? QString("%1 s").arg(pingDelai_.load()) : QString(); }},
+            {temoins::Verrou, "Verrouillage collant", [this] {
+                 return stickyLock_.load() ? QString("%1 %").arg(stickyForce_.load()) : QString(); }},
+        }, couleurTemoins, this);
+        new etat::Carte("Visée et armes", etatTab, {
+            {-1, "Assistance à la visée", [this, oui] { return oui(trackingActif_.load()); }},
+            {-1, "Soldats sans tag", [this, oui] { return oui(bodyFallbackAim_.load()); }},
+            {-1, "Boost poursuite", [this, oui] { return oui(chaseBoostEnabled_.load()); }},
+            {-1, "Suivre la taille du corps", [this, oui] { return oui(proportionalAim_.load()); }},
+            {-1, "Variation du point visé", [this, oui] { return oui(randomAimEnabled_.load()); }},
+            {-1, "Tir rapide (arme en main)", [this, oui] { return oui(rapidFire_.load()); }},
+            {-1, "Anti-recul (arme en main)", [this, oui] {
+                 return oui(recoilPct_.load() != 0.0 || recoilXPct_.load() != 0.0); }},
+        }, couleurTemoins, this);
+        new etat::Carte("Affichage", etatTab, {
+            {-1, "Cadres de détection", [this, oui] { return oui(showOverlays_.load()); }},
+            {-1, "Message d'arme", [this, oui] { return oui(noticeCfg_.enabled); }},
+            {-1, "Alerte RELOAD", [this, oui] { return oui(noticeCfg_.reload); }},
+            {-1, "Témoins sur la vidéo", [this, oui] { return oui(temoinsOn_); }},
+        }, couleurTemoins, this);
+        etatTab->addStretch(1);
         ui::card("Rechargement", weaponTab)->addWidget(noticePanel->autoReloadBox());
 
         // Switch d'arme en duel : presque à sec face à un ennemi, on passe à l'autre arme au lieu de recharger
@@ -3019,60 +3201,70 @@ public:
     }
 
 protected:
+    // Chaque raccourci laisse une trace : la touche appuyée et ce qu'elle a changé
+    void logTouche(const char *touche, const QString &effet) {
+        logMessage(QString("[Touche %1] %2").arg(QString::fromUtf8(touche), effet));
+    }
+    void logTouche(const char *touche, const char *effet) { logTouche(touche, QString::fromUtf8(effet)); }
+
     void keyPressEvent(QKeyEvent *e) override {
         // Touches 1, 2, 3, 4 de la rangée alphanumérique (compatible AZERTY sans Shift via nativeVirtualKey + QWERTY)
         if (!(e->modifiers() & Qt::KeypadModifier)) {
             const quint32 vk = e->nativeVirtualKey();
             if (vk == '1' || e->key() == Qt::Key_1 || e->key() == Qt::Key_Ampersand) {
+                logTouche("1", "vue 1");
                 applyViewProfile(1);
                 return;
             }
             if (vk == '2' || e->key() == Qt::Key_2 || e->key() == Qt::Key_Eacute) {
+                logTouche("2", "vue 2");
                 applyViewProfile(2);
                 return;
             }
             if (vk == '3' || e->key() == Qt::Key_3 || e->key() == Qt::Key_QuoteDbl) {
+                logTouche("3", "vue 3");
                 applyViewProfile(3);
                 return;
             }
             if (vk == '4' || e->key() == Qt::Key_4 || e->key() == Qt::Key_Apostrophe) {
+                logTouche("4", "vue 4");
                 applyViewProfile(4);
                 return;
             }
         }
 
         if (e->key() == Qt::Key_S && (e->modifiers() & Qt::ControlModifier)) {
-            if (!e->isAutoRepeat()) saveFavorite();
+            if (!e->isAutoRepeat()) {
+                logTouche("Ctrl+S", "sauvegarde des réglages");
+                saveFavorite();
+            }
             return;
         }
 
         switch (e->key()) {
         case Qt::Key_Q:
+            logTouche("Q", "fermeture");
             close();
             break;
         case Qt::Key_Escape:
             if (testPreviewActive_.load()) {
+                logTouche("Échap", "image de test fermée");
                 setTestPreviewMode(false);
             } else {
+                logTouche("Échap", "fermeture");
                 close();
-            }
-            break;
-        case Qt::Key_F:
-            if (isFullScreen()) {
-                applyViewProfile(lastWindowedProfile_);
-            } else {
-                applyViewProfile(4);
             }
             break;
         case Qt::Key_H:
             showHud_ = !showHud_;
+            logTouche("H", showHud_.load() ? "informations à l'écran : ACTIVEES" : "informations à l'écran : MASQUEES");
             refreshHudTexture();
             dispCv_.notify_one();
             break;
         case Qt::Key_V:
             vsync_ = !vsync_;
             dispCv_.notify_one();
-            logMessage(QString("[Display] VSync: %1").arg(vsync_.load() ? "ON" : "OFF (DirectFlip/VRR)"));
+            logTouche("V", QString("VSync : %1").arg(vsync_.load() ? "ON" : "OFF (DirectFlip/VRR)"));
             break;
         case Qt::Key_R: {
             const bool next = !showOverlays_.load();
@@ -3084,12 +3276,12 @@ protected:
             }
             overlayDirty_ = true;
             dispCv_.notify_one();
-            logMessage(QString("[Aim] Overlay (touche R) : %1").arg(next ? "ON" : "OFF"));
+            logTouche("R", QString("cadres de détection : %1").arg(next ? "ACTIVES" : "MASQUES"));
             break;
         }
         case Qt::Key_Z:
             roiActif_ = !roiActif_;
-            logMessage(QString("[IA] Mode capture : %1").arg(roiActif_.load() ? "ROI 640" : "FULL"));
+            logTouche("Z", QString("mode capture : %1").arg(roiActif_.load() ? "ROI 640" : "FULL"));
             break;
         case Qt::Key_G: {
             const bool next = !trackingActif_.load();
@@ -3099,29 +3291,30 @@ protected:
                 aimCheckBox_->setChecked(next);
                 aimCheckBox_->blockSignals(false);
             }
-            logMessage(QString("[IHM] Aim Assist (touche G) : %1").arg(next ? "ACTIVE" : "DESACTIVE"));
+            logTouche("G", QString("assistance à la visée : %1").arg(next ? "ACTIVE" : "DESACTIVE"));
             break;
         }
         case Qt::Key_Up:
         case Qt::Key_Plus:
+            logTouche("Haut / +", "tracking plus rapide");
             setTrackingGain(trackingGain_.load() + 0.15, true);
             break;
         case Qt::Key_Down:
         case Qt::Key_Minus:
+            logTouche("Bas / -", "tracking moins rapide");
             setTrackingGain(trackingGain_.load() - 0.15, true);
             break;
         case Qt::Key_Right:
+            logTouche("Droite", "point visé plus bas (+5 px)");
             setTagOffsets(int(std::round(tagOffsetXPx_.load())),
                           int(std::round(tagOffsetYPx_.load())) + 5,
                           true);
             break;
         case Qt::Key_Left:
+            logTouche("Gauche", "point visé plus haut (-5 px)");
             setTagOffsets(int(std::round(tagOffsetXPx_.load())),
                           int(std::round(tagOffsetYPx_.load())) - 5,
                           true);
-            break;
-        case Qt::Key_B:
-            bodyAsync_ = !bodyAsync_;
             break;
         case Qt::Key_T:
             if (!e->isAutoRepeat()) {
@@ -3132,7 +3325,7 @@ protected:
                                             .count();
                 testRotateUntilMs_.store(untilMs, std::memory_order_relaxed);
                 capCv_.notify_one();
-                logMessage(QString("[Test HID] Touche T : rotation droite (+%1) pendant %2 s")
+                logTouche("T", QString("test manette : rotation droite (+%1) pendant %2 s")
                                .arg(kTestRotateStick, 0, 'f', 0)
                                .arg(kTestRotateDurationMs / 1000.0, 0, 'f', 1));
             }
@@ -3251,6 +3444,15 @@ private:
         strafeMs_.store(std::clamp(s.value("aim/strafeMs", strafeMs_.load()).toInt(), 150, 800));
         autoSwitch_.store(s.value("aim/autoSwitch", autoSwitch_.load()).toBool());
         switchAmmo_.store(std::clamp(s.value("aim/switchAmmo", switchAmmo_.load()).toInt(), 0, 10));
+        stickyLock_.store(s.value("aim/stickyLock", stickyLock_.load()).toBool());
+        stickyForce_.store(std::clamp(s.value("aim/stickyForce", stickyForce_.load()).toInt(), 20, 90));
+        temoinsOn_ = s.value("hud/temoins", temoinsOn_).toBool();
+        temoinsPosition_.store(std::clamp(s.value("hud/temoinsPos", temoinsPosition_.load()).toInt(), 0, 5));
+        autoPing_.store(s.value("aim/autoPing", autoPing_.load()).toBool());
+        pingDelai_.store(std::clamp(s.value("aim/pingDelai", pingDelai_.load()).toInt(), 2, 10));
+        duelPose_.store(std::clamp(s.value("aim/duelPose", duelPose_.load()).toInt(), 0, 2));
+        dropMinPct_.store(std::clamp(s.value("aim/dropMinPct", dropMinPct_.load()).toInt(), 0, 70));
+        dropMaxPct_.store(std::clamp(s.value("aim/dropMaxPct", dropMaxPct_.load()).toInt(), 20, 100));
         proportionalAim_.store(s.value("aim/proportional", proportionalAim_.load()).toBool());
         proportionalBeforeRandom_ = s.value("aim/proportionalBeforeRandom", false).toBool();
         aimBodyPct_.store(std::clamp(s.value("aim/bodyPct", aimBodyPct_.load()).toInt(), 0, 100));
@@ -3323,6 +3525,15 @@ private:
         s.setValue("aim/strafeMs", strafeMs_.load());
         s.setValue("aim/autoSwitch", autoSwitch_.load());
         s.setValue("aim/switchAmmo", switchAmmo_.load());
+        s.setValue("aim/duelPose", duelPose_.load());
+        s.setValue("aim/autoPing", autoPing_.load());
+        s.setValue("hud/temoins", temoinsOn_);
+        s.setValue("hud/temoinsPos", temoinsPosition_.load());
+        s.setValue("aim/stickyLock", stickyLock_.load());
+        s.setValue("aim/stickyForce", stickyForce_.load());
+        s.setValue("aim/pingDelai", pingDelai_.load());
+        s.setValue("aim/dropMinPct", dropMinPct_.load());
+        s.setValue("aim/dropMaxPct", dropMaxPct_.load());
         s.setValue("aim/proportional", proportionalAim_.load());
         s.setValue("aim/proportionalBeforeRandom", proportionalBeforeRandom_);
         s.setValue("aim/bodyPct", aimBodyPct_.load());
@@ -3658,6 +3869,35 @@ private:
             capStatusLbl_->setStyleSheet(capOk ? "color: #4ade80;" : "color: #f87171;");
         }
     }
+    // Bande de pictogrammes : redessinée seulement quand une fonction change d'état (thread UI)
+    void refreshTemoins() {
+        int actives = 0, allumees = 0;
+        if (temoinsOn_ && showHud_.load()) {
+            const bool on[temoins::Nombre] = {
+                autoFire_.load(), autoMeleeEnabled_.load(), noticeCfg_.reload && noticeCfg_.autoReload,
+                autoStrafe_.load(), autoSwitch_.load(), duelPose_.load() != 0, autoPing_.load(), stickyLock_.load()};
+            const int64_t now = temoins::maintenantMs();
+            for (int f = 0; f < temoins::Nombre; ++f) {
+                if (!on[f]) continue;
+                actives |= 1 << f;
+                if (now - temoinVu_[f].load() < 600) allumees |= 1 << f; // assez long pour être vu
+            }
+        }
+        const bool allonge = duelPose_.load() == 2;
+        const QString key = QString("%1|%2|%3|%4").arg(actives).arg(allumees).arg(allonge).arg(noticeCfg_.color.name());
+        if (key == temoinsKey_) return;
+        temoinsKey_ = key;
+        QImage img = temoins::bande(actives, allumees, allonge, noticeCfg_.color);
+        temoinsVisible_ = !img.isNull();
+        if (temoinsVisible_) {
+            std::lock_guard<std::mutex> lk(hudMutex_);
+            temoinsImg_ = std::move(img);
+            temoinsDirty_ = true;
+        }
+        overlayDirty_ = true;
+        dispCv_.notify_one();
+    }
+
     void refreshHudTexture() {
         const bool anyEnabled = showHud_.load() && (displayCfg_.showFps || displayCfg_.showCamFps);
         hudVisibleAtomic_.store(anyEnabled);
@@ -4036,6 +4276,18 @@ private:
                     needRedraw = true;
                 }
             }
+            if (temoinsDirty_.exchange(false)) {
+                QImage bande;
+                {
+                    std::lock_guard<std::mutex> lk(hudMutex_);
+                    bande = temoinsImg_;
+                }
+                if (!bande.isNull()) {
+                    renderer.uploadToastBgra(bande.constBits(), bande.width(), bande.height(),
+                                             static_cast<int>(bande.bytesPerLine()), 2);
+                    needRedraw = true;
+                }
+            }
             if (noticeDirty_.exchange(false)) {
                 QImage notice;
                 {
@@ -4164,7 +4416,8 @@ private:
 
             const auto r0 = std::chrono::steady_clock::now();
             renderer.renderAndPresent(lineVerts, overlayLabels, hudVisibleAtomic_.load(), hudPositionAtomic_.load(), vsync_.load(), noticeVisible_.load(), noticePosition_.load(),
-                                     reloadVisible_.load(), reloadPosition_.load());
+                                     reloadVisible_.load(), reloadPosition_.load(),
+                                     temoinsVisible_.load(), temoinsPosition_.load());
             const auto r1 = std::chrono::steady_clock::now();
             lastRenderMs = std::chrono::duration<double, std::milli>(r1 - r0).count();
 
@@ -4543,6 +4796,9 @@ private:
         double prevCibleX = 0.0;
         double prevCibleY = 0.0;
         std::chrono::steady_clock::time_point prevCibleTime{};
+        // Verrouillage collant : ancre et vitesse à l'écran de la cible accrochée
+        double lockX = 0.0, lockY = 0.0, lockVx = 0.0, lockVy = 0.0;
+        std::chrono::steady_clock::time_point lockSeen{};
         double dErrX = 0.0;
         double dErrY = 0.0;
         double worldVelX = 0.0; // Vitesse monde estimée de la cible (px/s, indépendante du mouvement caméra)
@@ -4564,6 +4820,9 @@ private:
         std::chrono::steady_clock::time_point meleeHoldUntil{};
         std::chrono::steady_clock::time_point strafeUntil{};
         std::chrono::steady_clock::time_point duelUntil{};
+        std::chrono::steady_clock::time_point pingUntil{}, pingNext{};
+        int pingVues = 0; // images de suite avec le viseur sur l'ennemi
+        std::chrono::steady_clock::time_point dropUntil{}; // ennemi assez près pour le dropshot
         std::chrono::steady_clock::time_point lastMeleeLog{};
         struct HeldBody {
             cv::Rect rect;
@@ -4674,7 +4933,7 @@ private:
                     const double recul = (recoilRecorder_.active() || stickCalibrator_.active()) ? 0.0 : recoilPct_.load();
                     const double reculX = (recoilRecorder_.active() || stickCalibrator_.active()) ? 0.0 : recoilXPct_.load();
                     const double rapide = (!stickCalibrator_.active() && rapidFire_.load()) ? 1.0 : 0.0;
-                    t2.send({1.0, 0.0, 0.0, recul, reculX, rapide, 0.0});
+                    t2.send({1.0, 0.0, 0.0, recul, reculX, rapide > 0.0 ? double(titan::kTirRapide) : 0.0});
                 }
                 if (testActivePre) {
                     t2.send({1.0, kTestRotateStick, 0.0});
@@ -4796,9 +5055,9 @@ private:
                 needEnemies = aimOverlayCfg_.showEnemies;
                 needAllies  = aimOverlayCfg_.showAllies;
             }
-            const bool bodyNeedAlways = (bodyFallbackOn || autoMeleeEnabled_.load()) && trackingActif_.load();
+            const bool bodyNeedAlways = (bodyFallbackOn || autoMeleeEnabled_.load() || duelPose_.load() == 2 || autoPing_.load()) && trackingActif_.load();
             const bool bodyNeedAux = needGeneric || needEnemies || needAllies ||
-                                     ((proportionalAim_.load() || randOn || autoFire_.load() || autoMeleeEnabled_.load()) && trackingActif_.load());
+                                     ((proportionalAim_.load() || randOn || autoFire_.load() || autoMeleeEnabled_.load() || duelPose_.load() == 2 || autoPing_.load()) && trackingActif_.load());
             bool bodyDispatched = false;
 #ifdef HAVE_ONNXRUNTIME
             Yolo::prepareBlob(frameInfer, kModelSize, sharedBlobMat, scratchRedim, scratchCarre, echelle, padX, padY);
@@ -5060,8 +5319,28 @@ private:
                 return ar >= 0.55 && ar <= 3.8;
             };
 
+            // Verrouillage collant : où la cible accrochée devrait être sur cette image. Oubliée après
+            // 300 ms sans la voir (morte ou hors champ).
+            const double depuisLock = std::chrono::duration<double>(tEnd - lockSeen).count();
+            const bool lockActif = stickyLock_.load() && trackingActif_.load() && depuisLock < 0.3;
+            const double lockPredX = lockX + lockVx * depuisLock;
+            const double lockPredY = lockY + lockVy * depuisLock;
+            const double lockPoids = 1.0 - stickyForce_.load() / 100.0; // distance comptée pour la cible accrochée
+            constexpr double kLockRayon = 90.0;
+
             const double offsetXPx = tagOffsetXPx_.load();
             const double offsetYPx = tagOffsetYPx_.load();
+            const void *accroche = nullptr;
+            double accrocheDist = kLockRayon;
+            if (lockActif) {
+                for (const auto &h : heldEnemyTags) {
+                    const double d = std::hypot(h.anchorX - lockPredX, h.anchorY - lockPredY);
+                    if (d < accrocheDist) {
+                        accrocheDist = d;
+                        accroche = &h;
+                    }
+                }
+            }
             for (const auto &h : heldEnemyTags) {
                 const auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.lastSeen).count();
                 if (ageMs > kTrackHoldMs) continue;
@@ -5087,7 +5366,7 @@ private:
 
                 const double dx = tx - cx0;
                 const double dy = ty - cy0;
-                const double d2 = dx * dx + dy * dy;
+                const double d2 = (dx * dx + dy * dy) * (&h == accroche ? lockPoids * lockPoids : 1.0);
                 if (d2 < bestDist2) {
                     bestDist2 = d2;
                     bestAgeMs = ageMs;
@@ -5151,6 +5430,18 @@ private:
                                  }),
                                  heldBodies.end());
 
+                const void *corpsAccroche = nullptr;
+                double corpsDist = kLockRayon;
+                if (lockActif) {
+                    for (const auto &hb : heldBodies) {
+                        if (hb.lastSeen != tEnd || hb.hits < 2) continue;
+                        const double d = std::hypot(hb.rect.x + hb.rect.width * 0.5 - lockPredX, hb.rect.y - lockPredY);
+                        if (d < corpsDist) {
+                            corpsDist = d;
+                            corpsAccroche = &hb;
+                        }
+                    }
+                }
                 for (const auto &hb : heldBodies) {
                     if (hb.lastSeen != tEnd || hb.hits < 2) continue;
                     if (isAllyByTag(hb.rect)) continue;
@@ -5160,7 +5451,7 @@ private:
                     if (!isInsideRoi(tx, hb.rect.y + hb.rect.height * 0.5) && !isInsideRoi(tx, ty)) continue;
                     const double dx = tx - cx0;
                     const double dy = ty - cy0;
-                    const double d2 = dx * dx + dy * dy;
+                    const double d2 = (dx * dx + dy * dy) * (&hb == corpsAccroche ? lockPoids * lockPoids : 1.0);
                     if (d2 < bestDist2) {
                         bestDist2 = d2;
                         bestAgeMs = 0;
@@ -5196,6 +5487,17 @@ private:
             const double effGainScale = std::min(kGainScalePx, roiRad);
             // Commande stick uniquement sur détection fraîche (frame courante) : zéro poussée fantôme quand la cible meurt ou disparaît
             const bool trackFresh = found && bestAgeMs == 0;
+            if (trackFresh && trackingActif_.load()) {
+                // Même cible que précédemment : sa vitesse à l'écran sert à la retrouver à l'image suivante
+                const bool meme = lockActif && depuisLock > 1e-4 &&
+                                  std::hypot(bestAnchorX - lockPredX, bestAnchorY - lockPredY) < kLockRayon;
+                lockVx = meme ? 0.6 * lockVx + 0.4 * std::clamp((bestAnchorX - lockX) / depuisLock, -2000.0, 2000.0) : 0.0;
+                lockVy = meme ? 0.6 * lockVy + 0.4 * std::clamp((bestAnchorY - lockY) / depuisLock, -2000.0, 2000.0) : 0.0;
+                lockX = bestAnchorX;
+                lockY = bestAnchorY;
+                lockSeen = tEnd;
+                if (meme) temoinVu_[temoins::Verrou].store(temoins::maintenantMs());
+            }
 
             if (trackFresh && trackingActif_.load()) {
                 const auto nowFf = std::chrono::steady_clock::now();
@@ -5432,7 +5734,7 @@ private:
                 const double recul = (recording || calibrating) ? 0.0 : recoilPct_.load();
                 const double reculX = (recording || calibrating) ? 0.0 : recoilXPct_.load();
                 const double rapide = (!calibrating && rapidFire_.load()) ? 1.0 : 0.0;
-                // 7e valeur : tir automatique (réglé par arme dans l'onglet Armes)
+                // Tir automatique (réglé par arme dans l'onglet Armes)
                 const bool allowed = autoFire_.load() && trackingActif_.load() && !recording && !calibrating;
                 const auto nowFire = std::chrono::steady_clock::now();
                 if (!allowed) {
@@ -5468,7 +5770,7 @@ private:
                         fireUntil = nowFire + std::chrono::milliseconds(burstMs);
                     }
                 }
-                // 8e valeur : auto-reload (1.0 quand les munitions passent sous le seuil configuré et option cochée)
+                // Auto-reload (1.0 quand les munitions passent sous le seuil configuré et option cochée)
                 // Duel : un ennemi vu dans les 300 dernières ms
                 if (!trackingActif_.load() || recording || calibrating) {
                     duelUntil = std::chrono::steady_clock::time_point{};
@@ -5479,7 +5781,7 @@ private:
                 // En duel avec le changement d'arme actif, on ne recharge pas
                 const double recharger = (!recording && !calibrating && autoReloadSignal_.load() &&
                                           !(autoSwitch_.load() && duel)) ? 1.0 : 0.0;
-                // 9e valeur : spam coup de couteau auto R3 (1.0 = toujours, 2.0 = uniquement si L2 maintenu)
+                // Spam coup de couteau auto R3 (toujours, ou uniquement si L2 maintenu)
                 // Inspecte directement TOUS les corps détectés sur la frame (y compris si le tag est hors ROI ou caché par un autre ennemi)
                 const bool meleeAllowed = autoMeleeEnabled_.load() && trackingActif_.load() && !recording && !calibrating;
                 if (!meleeAllowed) {
@@ -5537,11 +5839,10 @@ private:
                     }
                 }
                 const bool meleeActive = meleeAllowed && nowFire < meleeHoldUntil;
-                const double couteau = meleeActive ? (autoMeleeRequireAds_.load() ? 2.0 : 1.0) : 0.0;
                 // La rafale se poursuit pendant sa durée minimale configurée pour cette arme (résiste au flash du canon)
                 const bool fire = allowed && !meleeActive && nowFire < fireUntil;
                 wasFiring = fire;
-                // 10e et 11e valeurs : auto-strafe (amplitude du stick, puis durée d'un côté en pas de 50 ms,
+                // 7e et 8e valeurs : auto-strafe (amplitude du stick, puis durée d'un côté en pas de 50 ms,
                 // les valeurs envoyées étant bornées à 100). Le script ne l'applique que pendant le tir.
                 const bool strafeAllowed = autoStrafe_.load() && trackingActif_.load() && !recording && !calibrating;
                 if (!strafeAllowed) {
@@ -5555,16 +5856,58 @@ private:
                 predictor.record(std::chrono::steady_clock::now(), sentRx, sentRy);
                 if (wasCalibrating && !calibrating) predictor.load(calibrationPath); // nouvelle calibration
                 wasCalibrating = calibrating;
-                // 12e valeur : changement d'arme. 0 = assez de balles (réarme le script), 1 = chargeur presque
-                // vide ou illisible, 2 = presque vide en plein duel (le script appuie une seule fois)
+                // Tous les oui/non tiennent dans un seul mot (poids définis dans titan_hid.hpp)
+                const bool enDuel = duel && !meleeActive;
                 const int balles = ammoConfirmed_.load();
-                double changer = 0.0;
-                if (autoSwitch_.load()) {
-                    if (balles < 0) changer = 1.0;
-                    else if (balles <= switchAmmo_.load()) changer = (duel && !meleeActive) ? 2.0 : 1.0;
+                int etats = 0;
+                if (rapide > 0.0) etats |= titan::kTirRapide;
+                if (fire) etats |= titan::kTirAuto;
+                if (recharger > 0.0) etats |= titan::kRecharger;
+                if (meleeActive) etats |= autoMeleeRequireAds_.load() ? titan::kCouteauVisee : titan::kCouteau;
+                if (enDuel) etats |= titan::kDuel;
+                if (duelPose_.load() == 1) etats |= titan::kAccroupi;
+                // Dropshot : ennemi ni trop loin ni trop près, d'après sa taille à l'écran (inconnue = pas de dropshot)
+                double tailleEnnemi = std::max(bodyTall, bestHasBodyBox ? bestBodyRect.height : 0.0);
+                // Bas du corps caché par l'arme ou hors écran : la largeur révèle la vraie proximité
+                if (bestHasBodyBox && bestBodyRect.y + bestBodyRect.height >= frameH * 0.62) {
+                    tailleEnnemi = std::max(tailleEnnemi, bestBodyRect.width * 2.2);
                 }
-                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0, recharger, couteau,
-                                   strafe, strafePas, changer});
+                const double taillePct = 100.0 * tailleEnnemi / frameH;
+                const int dropMin = dropMinPct_.load();
+                const int dropMax = dropMaxPct_.load();
+                const bool aDistance = (dropMin == 0 && dropMax >= 100) ||
+                                       (trackFresh && tailleEnnemi > 0.0 && taillePct >= dropMin &&
+                                        (dropMax >= 100 || taillePct <= dropMax));
+                if (!enDuel || (trackFresh && !aDistance)) {
+                    dropUntil = std::chrono::steady_clock::time_point{};
+                } else if (aDistance) {
+                    dropUntil = nowFire + std::chrono::milliseconds(300);
+                }
+                if (duelPose_.load() == 2 && nowFire < dropUntil) etats |= titan::kAllonge;
+                if (autoSwitch_.load() && balles <= switchAmmo_.load()) etats |= titan::kPresqueVide; // -1 = illisible
+                // Ping : le jeu marque ce qui est sous le viseur, il faut donc être dessus (3 images de suite)
+                const bool surEnnemi =
+                    trackFresh && ((bestHasBodyBox && bestBodyRect.contains(cv::Point2d(cx0, cy0))) ||
+                                   std::hypot(bestCible.x - cx0, bestCible.y - cy0) <= 40.0);
+                pingVues = (autoPing_.load() && enDuel && surEnnemi) ? std::min(pingVues + 1, 3) : 0;
+                if (pingVues >= 3 && nowFire >= pingNext) {
+                    pingUntil = nowFire + std::chrono::milliseconds(150);
+                    pingNext = nowFire + std::chrono::seconds(pingDelai_.load());
+                }
+                if (autoPing_.load() && enDuel && nowFire < pingUntil) etats |= titan::kPing;
+                // Témoins à l'écran : ce qui est demandé au Titan Two à cet instant
+                const int64_t vuMs = temoins::maintenantMs();
+                const auto temoin = [&](temoins::Fonction f, bool declenche) {
+                    if (declenche) temoinVu_[f].store(vuMs);
+                };
+                temoin(temoins::TirAuto, fire);
+                temoin(temoins::Couteau, meleeActive);
+                temoin(temoins::Recharge, recharger > 0.0);
+                temoin(temoins::Strafe, strafing);
+                temoin(temoins::Changement, enDuel && (etats & titan::kPresqueVide));
+                temoin(temoins::Posture, enDuel && (etats & (titan::kAccroupi | titan::kAllonge)));
+                temoin(temoins::Ping, etats & titan::kPing);
+                written = t2.send({1.0, sentRx, sentRy, recul, reculX, double(etats), strafe, strafePas});
             }
 
             // 4) APRÈS envoi Titan Two : récupère les corps déjà calculés en parallèle (zéro attente avant envoi T2 !)
@@ -5574,7 +5917,7 @@ private:
             std::vector<cv::Rect> corpsEnnemis;
             std::vector<cv::Rect> corpsAllies;
 
-            const bool aimNeedsBody = (proportionalAim_.load() || randOn || autoFire_.load() || autoMeleeEnabled_.load()) && trackingActif_.load() && !heldEnemyTags.empty();
+            const bool aimNeedsBody = (proportionalAim_.load() || randOn || autoFire_.load() || autoMeleeEnabled_.load() || duelPose_.load() == 2 || autoPing_.load()) && trackingActif_.load() && !heldEnemyTags.empty();
             if (overlaysOn) {
                 if (needEnemies) {
                     displayEnemyTags.reserve(heldEnemyTags.size());
@@ -5896,6 +6239,19 @@ private:
     std::atomic<bool> autoSwitch_{false};       // Changement d'arme en duel quand le chargeur est presque vide
     std::atomic<int> switchAmmo_{3};            // Balles restantes qui déclenchent le changement (0..10)
     std::atomic<int> ammoConfirmed_{-1};        // Dernier compte de balles fiable, -1 si inconnu
+    std::atomic<int> duelPose_{0};              // Posture en duel : 0 = aucune, 1 = accroupi, 2 = allongé
+    std::atomic<int> dropMinPct_{30};           // Hauteur mini de l'ennemi pour s'allonger (% écran, 0 = toujours)
+    std::atomic<int> dropMaxPct_{70};           // Au-delà, l'ennemi est trop près pour s'allonger (100 = sans limite)
+    std::atomic<bool> stickyLock_{false};       // La cible accrochée garde la priorité
+    std::atomic<int> stickyForce_{60};          // 20..90 % : avantage donné à la cible accrochée
+    bool temoinsOn_ = true;                     // Pictogrammes des fonctions sur la vidéo
+    std::atomic<int> temoinsPosition_{3};       // 0=Haut-Gauche ... 5=Bas-Droite
+    std::array<std::atomic<int64_t>, temoins::Nombre> temoinVu_{}; // dernier déclenchement (ms)
+    QImage temoinsImg_;
+    QString temoinsKey_;
+    std::atomic<bool> temoinsDirty_{false}, temoinsVisible_{false};
+    std::atomic<bool> autoPing_{false};         // Ping automatique de l'ennemi sous le viseur
+    std::atomic<int> pingDelai_{4};             // Secondes entre deux pings (2..10)
     std::atomic<bool> autoStrafe_{false};       // Auto-strafe pendant le tir quand un ennemi est vu
     std::atomic<int> strafeForce_{70};          // Amplitude du stick gauche (30..100 %)
     std::atomic<int> strafeMs_{300};            // Durée de chaque côté (150..800 ms)
@@ -5924,7 +6280,6 @@ private:
     std::atomic<int> randomRectHeightPx_{kDefaultRandRectHPx}; // Hauteur de la zone rectangulaire (8..200 px)
     std::atomic<double> randomOffsetXPx_{0.0};                 // Position X indépendante (modes Zone libre / Rectangle)
     std::atomic<double> randomOffsetYPx_{42.0};                // Position Y indépendante (modes Zone libre / Rectangle)
-    std::atomic<bool> bodyAsync_{false}; // SEQ par défaut : évite la sérialisation Stream 0 entre 2 threads CUDA
     std::atomic<int64_t> testRotateUntilMs_{0}; // Fin du test rotation droite touche T (steady_clock ms)
 
     // Partagé worker -> D3D11 (overlays légers)

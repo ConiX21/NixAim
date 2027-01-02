@@ -32,6 +32,8 @@ add_executable(VectorAim
     src/favorites.hpp
     src/splash.hpp
     src/cursor_hide.hpp
+    src/temoins.hpp
+    src/etat_panel.hpp
     src/titan_hid.hpp
     src/yolo.hpp
 )

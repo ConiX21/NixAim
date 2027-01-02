@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
 ## Raccourcis clavier
-- `F` : Plein écran
+- `1` à `4` : Profils de vue (tout, sans logs, jeu seul, plein écran)
 - `H` : Afficher / masquer le HUD
 - `R` : Afficher / masquer les overlays (carré ROI + boîtes + badges `ENEMY`/`ALLY`)
 - `G` : Activer / désactiver le tracking Titan Two

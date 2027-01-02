@@ -35,7 +35,8 @@ combo StrafeHorloge {
     wait(50);
     strafe_temps = strafe_temps + 1.0;
 }
-fix32 changer = 0.0;       // 12e valeur : 0 = assez de balles, 1 = presque vide, 2 = presque vide en duel
+fix32 etats = 0.0;         // 6e valeur : tous les oui/non additionnes (voir titan_hid.hpp)
+fix32 changer = 0.0;       // 0 = assez de balles, 1 = presque vide, 2 = presque vide en duel
 fix32 deja_change = 0.0;   // un seul changement tant que le chargeur reste presque vide
 
 // Appui court sur Triangle / Y (BUTTON_14) pour passer a l'autre arme
@@ -44,6 +45,50 @@ combo ChangerArme {
     wait(80);
     set_val(BUTTON_14, 0.0);
     wait(40);
+}
+fix32 duel = 0.0;          // 1 = VectorAim voit un ennemi
+fix32 pose_mode = 0.0;     // posture en duel : 0 = aucune, 1 = accroupi, 2 = allonge
+fix32 pose_faite = 0.0;    // 1 = le script t'a baisse, il faudra te relever
+fix32 ping = 0.0;          // 1 = VectorAim demande de marquer l'ennemi
+fix32 avant_ping = 0.0;    // un seul appui par demande
+fix32 couche = 0.0;        // 1 = le script t'a allonge (le strafe s'arrete)
+fix32 duel_actif = 0.0;    // temoin coupe si VectorAim n'envoie plus
+
+// Securite : oublie le duel si aucun paquet VectorAim n'arrive pendant 150 ms
+combo DuelActif {
+    duel_actif = 1.0;
+    wait(150);
+    duel_actif = 0.0;
+}
+
+// Appui court sur Rond / B (BUTTON_15) : accroupi
+combo Accroupir {
+    set_val(BUTTON_15, 100.0);
+    wait(80);
+    set_val(BUTTON_15, 0.0);
+}
+
+// Appui long sur Rond / B : allonge (dropshot)
+combo Allonger {
+    set_val(BUTTON_15, 100.0);
+    wait(600);
+    set_val(BUTTON_15, 0.0);
+}
+
+// Fin du duel : Croix / A (BUTTON_16) pour se relever, apres un court delai
+combo Relever {
+    wait(700);
+    set_val(BUTTON_16, 100.0);
+    wait(80);
+    set_val(BUTTON_16, 0.0);
+    pose_faite = 0.0;
+}
+
+// Ping : fleche Haut (BUTTON_10). Change le bouton ici si ton ping est ailleurs
+combo Ping {
+    set_val(BUTTON_10, 100.0);
+    wait(80);
+    set_val(BUTTON_10, 0.0);
 }
 
 // Spam rapide R3 / RS (BUTTON_6) tant qu'un ennemi reste tres proche
@@ -107,13 +152,61 @@ main {
             gcv_read(8, &aim_y);
             gcv_read(12, &recul_y);
             gcv_read(16, &recul_x);
-            gcv_read(20, &rapide);
-            gcv_read(24, &tir);
-            gcv_read(28, &recharger);
-            gcv_read(32, &couteau);
-            gcv_read(36, &strafe_force);
-            gcv_read(40, &strafe_pas);
-            gcv_read(44, &changer);
+            gcv_read(20, &etats);
+            gcv_read(24, &strafe_force);
+            gcv_read(28, &strafe_pas);
+            // Decodage : on retire les poids du plus grand au plus petit
+            changer = 0.0;
+            pose_mode = 0.0;
+            duel = 0.0;
+            couteau = 0.0;
+            recharger = 0.0;
+            tir = 0.0;
+            rapide = 0.0;
+            ping = 0.0;
+            if (etats >= 512.0) {
+                ping = 1.0;
+                etats = etats - 512.0;
+            }
+            if (etats >= 256.0) {
+                changer = 1.0;
+                etats = etats - 256.0;
+            }
+            if (etats >= 128.0) {
+                pose_mode = 2.0;
+                etats = etats - 128.0;
+            }
+            if (etats >= 64.0) {
+                pose_mode = 1.0;
+                etats = etats - 64.0;
+            }
+            if (etats >= 32.0) {
+                duel = 1.0;
+                etats = etats - 32.0;
+            }
+            if (etats >= 16.0) {
+                couteau = 2.0;
+                etats = etats - 16.0;
+            }
+            if (etats >= 8.0) {
+                couteau = 1.0;
+                etats = etats - 8.0;
+            }
+            if (etats >= 4.0) {
+                recharger = 1.0;
+                etats = etats - 4.0;
+            }
+            if (etats >= 2.0) {
+                tir = 1.0;
+                etats = etats - 2.0;
+            }
+            if (etats >= 1.0) {
+                rapide = 1.0;
+                etats = etats - 1.0;
+            }
+            if (changer == 1.0 && duel == 1.0) {
+                changer = 2.0; // presque vide en plein duel
+            }
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
@@ -125,6 +218,18 @@ main {
             couteau = 0.0;
             strafe_force = 0.0;
             changer = 0.0;
+            duel = 0.0;
+            ping = 0.0;
+        }
+        if (ping == 1.0 && avant_ping == 0.0) {
+            combo_restart(Ping);
+        }
+        avant_ping = ping;
+        if (duel == 1.0) {
+            combo_restart(DuelActif);
+        } else {
+            combo_stop(DuelActif);
+            duel_actif = 0.0;
         }
         if (strafe_force > 0.0) {
             combo_restart(StrafeActif);
@@ -205,8 +310,32 @@ main {
         combo_restart(ChangerArme);
     }
 
+    // Posture en duel : baisse des que tu tires sur un ennemi vu, releve quand le duel est fini
+    if (get_actual(BUTTON_15) > 0.0 || get_actual(BUTTON_16) > 0.0) {
+        pose_faite = 0.0; // tu geres toi-meme ta posture
+        combo_stop(Accroupir);
+        combo_stop(Allonger);
+        combo_stop(Relever);
+    }
+    if (duel_actif == 1.0) {
+        combo_stop(Relever);
+        if (pose_mode > 0.0 && pose_faite == 0.0 && (ma_gachette == 1.0 || auto_tir == 1.0)) {
+            pose_faite = 1.0;
+            couche = 0.0;
+            if (pose_mode == 2.0) {
+                couche = 1.0;
+                combo_restart(Allonger);
+            } else {
+                combo_restart(Accroupir);
+            }
+        }
+    } else if (pose_faite == 1.0) {
+        combo_run(Relever);
+    }
+
     // Auto-strafe : ennemi vu et tir en cours. Ton stick gauche pousse sur le cote reste prioritaire
     if (strafe_actif == 1.0 && (ma_gachette == 1.0 || auto_tir == 1.0)
+        && (couche == 0.0 || pose_faite == 0.0) // pas de strafe allonge
         && get_actual(STICK_2_X) > -25.0 && get_actual(STICK_2_X) < 25.0) {
         combo_run(StrafeHorloge);
         if (strafe_temps >= strafe_pas) {

@@ -109,7 +109,6 @@ Sur un fond très clair, la lecture peut échouer : l'arme précédente reste al
 | 2 | Jeu et réglages |
 | 3 | Jeu seul |
 | 4 | Plein écran |
-| F | Bascule le plein écran |
 | H | Affiche ou masque les informations |
 | V | Active ou désactive la synchronisation verticale |
 | Q | Quitte l'application |

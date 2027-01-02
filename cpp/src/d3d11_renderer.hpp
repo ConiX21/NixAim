@@ -289,7 +289,7 @@ public:
     }
 
     void uploadToastBgra(const uint8_t *bgraData, int width, int height, int stepBytes, int slot = 0) {
-        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0 || slot < 0 || slot > 1) return;
+        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0 || slot < 0 || slot > 2) return;
         ID3D11Texture2D *&tex = texToast_[slot];
         ID3D11ShaderResourceView *&srv = srvToast_[slot];
         int &tw = toastW_[slot], &th = toastH_[slot];
@@ -361,7 +361,9 @@ public:
                           bool drawToast = false,
                           int toastPosition = 1,
                           bool drawReload = false,
-                          int reloadPosition = 4) {
+                          int reloadPosition = 4,
+                          bool drawTemoins = false,
+                          int temoinsPosition = 3) {
         if (!ctx_ || !rtv_ || !swapChain_) return;
 
         const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -546,6 +548,10 @@ public:
         if (drawReload && srvToast_[1] && toastW_[1] > 0 && toastH_[1] > 0) {
             drawSprite(srvToast_[1], toastW_[1], toastH_[1], reloadPosition, 0.0f);
         }
+        if (drawTemoins && srvToast_[2] && toastW_[2] > 0 && toastH_[2] > 0) {
+            const float shift = (hudShown && temoinsPosition == hudPosition) ? static_cast<float>(hudH_) + 8.0f : 0.0f;
+            drawSprite(srvToast_[2], toastW_[2], toastH_[2], temoinsPosition, shift);
+        }
 
         if (vsync) {
             swapChain_->Present(1, 0);
@@ -565,7 +571,7 @@ public:
         }
         safeRelease(srvHud_);
         safeRelease(texHud_);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             safeRelease(srvToast_[i]);
             safeRelease(texToast_[i]);
             toastW_[i] = toastH_[i] = 0;
@@ -824,10 +830,10 @@ private:
     int hudW_ = 0;
     int hudH_ = 0;
 
-    ID3D11Texture2D *texToast_[2] = {};
-    ID3D11ShaderResourceView *srvToast_[2] = {};
-    int toastW_[2] = {};
-    int toastH_[2] = {};
+    ID3D11Texture2D *texToast_[3] = {};
+    ID3D11ShaderResourceView *srvToast_[3] = {};
+    int toastW_[3] = {};
+    int toastH_[3] = {};
 };
 
 #endif // _WIN32
