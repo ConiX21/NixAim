@@ -35,7 +35,6 @@ struct NoticeConfig {
     bool reloadSound = false;  // signal sonore quand le seuil est atteint
     int soundKind = 1;         // 0=bip, 1=double bip, 2=alarme
     int soundVolume = 50;      // %
-    int reloadPct = 25;        // seuil, en % du chargeur
     int zoneX = 1620, zoneY = 990, zoneW = 162; // repère 1920x1080, hauteur fixe 32
     bool range = false; // mode Stand de tir : la zone ci-dessus est alors celle du stand
 };
@@ -45,7 +44,7 @@ public:
     using Changed = std::function<void(const NoticeConfig &)>;
 
     NoticePanel(const QString &iniPath, Changed changed, std::function<void()> preview,
-                std::function<QString()> readName, std::function<int()> readAmmo, std::function<void()> forgetMags,
+                std::function<QString()> readName, std::function<int()> readAmmo,
                 QWidget *parent = nullptr)
         : QWidget(parent), iniPath_(iniPath), changed_(std::move(changed)) {
         load();
@@ -118,9 +117,12 @@ public:
         autoReloadControls_ = new QWidget(autoReloadBox_);
         auto *controlsLay = box(autoReloadControls_);
         autoLay->addWidget(autoReloadControls_);
-        slider("Seuil", " % du chargeur", 5, 80, cfg_.reloadPct, controlsLay);
+        auto *rouge = new QLabel("Se déclenche quand le jeu affiche les balles en rouge.", autoReloadControls_);
+        rouge->setObjectName("muted");
+        rouge->setWordWrap(true);
+        controlsLay->addWidget(rouge);
         auto *autoRel = check("Auto reload (Titan Two)", cfg_.autoReload, controlsLay);
-        autoRel->setToolTip("Envoie automatiquement un appui court sur Recharger (Carré / X) au script GPC dès que le seuil est atteint.");
+        autoRel->setToolTip("Envoie automatiquement un appui court sur Recharger (Carré / X) au script GPC dès que le compteur est rouge.");
         connect(autoRel, &QCheckBox::toggled, this, [this](bool v) { cfg_.autoReload = v; apply(); });
         slider("Taille", " px", 16, 96, cfg_.reloadSize, reloadLay);
         slider("Hauteur", " px depuis le haut", 0, 1040, cfg_.reloadY, reloadLay);
@@ -160,9 +162,6 @@ public:
             refreshVisibility();
             apply();
         });
-        auto *forget = button("Oublier les tailles de chargeur", nullptr);
-        forget->setToolTip("À utiliser si le RELOAD se déclenche au mauvais moment.");
-        connect(forget, &QPushButton::clicked, this, [forgetMags = std::move(forgetMags)]() { forgetMags(); });
         reloadSwitch_ = titleSwitch(cfg_.reload);
         connect(reloadSwitch_, &QCheckBox::toggled, this, [this](bool v) {
             cfg_.reload = v;
@@ -212,7 +211,6 @@ public:
             apply();
         });
 
-        zoneLay->addWidget(forget);
 
         auto *timer = new QTimer(this);
         connect(timer, &QTimer::timeout, this,
@@ -328,7 +326,6 @@ private:
         cfg_.reloadSound = s.value("notice/reloadSound", cfg_.reloadSound).toBool();
         cfg_.soundKind = std::clamp(s.value("notice/soundKind", cfg_.soundKind).toInt(), 0, 2);
         cfg_.soundVolume = std::clamp(s.value("notice/soundVolume", cfg_.soundVolume).toInt(), 5, 100);
-        cfg_.reloadPct = std::clamp(s.value("notice/reloadPct", cfg_.reloadPct).toInt(), 5, 80);
         normalZone_ = {s.value("ocr/x", cfg_.zoneX).toInt(), s.value("ocr/y", cfg_.zoneY).toInt(),
                        s.value("ocr/w", cfg_.zoneW).toInt()};
         // Au premier usage, le stand part de la zone du jeu normal
@@ -355,7 +352,6 @@ private:
         s.setValue("notice/reloadBlinkMs", cfg_.reloadBlinkMs);
         s.setValue("notice/reloadSize", cfg_.reloadSize);
         s.setValue("notice/reloadY", cfg_.reloadY);
-        s.setValue("notice/reloadPct", cfg_.reloadPct);
         s.setValue("notice/reloadSound", cfg_.reloadSound);
         s.setValue("notice/soundKind", cfg_.soundKind);
         s.setValue("notice/soundVolume", cfg_.soundVolume);

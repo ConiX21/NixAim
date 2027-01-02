@@ -1,3 +1,4 @@
+#include <fstream>
 #include <QApplication>
 #include <QProcess>
 #include <QMessageBox>
@@ -61,6 +62,7 @@
 #include "gps_panel.hpp"
 #include "splash.hpp"
 #include "yolo.hpp"
+#include "melee_detector.hpp"
 #ifdef _WIN32
 #include "d3d11_renderer.hpp"
 #include "elgato_mf.hpp"
@@ -2389,7 +2391,7 @@ public:
         poseCombo->setFocusPolicy(Qt::NoFocus);
         poseCombo->addItems({"Désactivé", "S'accroupir (crouch-shot)", "S'allonger (dropshot)"});
         poseCombo->setCurrentIndex(duelPose_.load());
-        poseCombo->setToolTip("Quand tu tires sur un ennemi vu : appui court ou long sur Rond / B, puis Croix / A pour te relever à la fin du duel.\nSi tu appuies toi-même sur Rond ou Croix, tu reprends la main.");
+        poseCombo->setToolTip("Quand tu tires sur un ennemi vu : appui court ou long sur Rond / B, puis Croix / A pour te relever dès que tu ne tires plus.\nSi tu appuies toi-même sur Rond ou Croix, tu reprends la main.");
         poseLay->addWidget(poseCombo);
         // Distance du dropshot, mesurée par la taille de l'ennemi à l'écran : ni trop loin, ni trop près
         const auto addDropSlider = [this, poseLay, aimSec](std::atomic<int> &valeur, int mini, int maxi,
@@ -2939,7 +2941,7 @@ public:
             },
             [this]() { showNotice("La courbe de \"TEST\" est appliquée"); },
             [this]() { return readWeaponName(); }, [this]() { return ammoSeen_.load(); },
-            [this]() { forgetMagSizes(); }, screenSec);
+            screenSec);
         auto *alertTitle = new QLabel("ALERTES", screenSec);
         alertTitle->setObjectName("sectionTitle");
         screenTab->addWidget(alertTitle);
@@ -2970,7 +2972,13 @@ public:
             screenTab->parentWidget());
         ui::card("GPS mini-carte", screenTab, gpsPanel->titleSwitch())->addWidget(gpsPanel);
         auto *gpsTimer = new QTimer(this);
-        QObject::connect(gpsTimer, &QTimer::timeout, this, [this]() { refreshGps(); });
+        QObject::connect(gpsTimer, &QTimer::timeout, this, [this, gpsPanel]() {
+            refreshGps();
+            static const char *textes[] = {"GPS arrêté", "Mini-carte non reconnue : vérifiez le cadre d'analyse",
+                                           "Aucun ennemi devant vous sur la mini-carte", "Ennemi devant, mais pas de chemin trouvé",
+                                           "Guidage en cours"};
+            gpsPanel->montrerEtat(QString::fromUtf8("● ") + QString::fromUtf8(textes[gps_.actif.load() ? gps_.etat.load() : 0]));
+        });
         gpsTimer->start(100);
 
         auto *temoinsCheck = new ToggleSwitch("", this);
@@ -3010,11 +3018,11 @@ public:
                  if (!autoMeleeEnabled_.load()) return QString();
                  return autoMeleeRequireAds_.load() ? QString("avec L2") : QString("oui"); }},
             {temoins::Recharge, "Rechargement auto", [this] {
-                 return noticeCfg_.reload && noticeCfg_.autoReload ? QString("à %1 %").arg(noticeCfg_.reloadPct) : QString(); }},
+                 return noticeCfg_.reload && noticeCfg_.autoReload ? QString("compteur rouge") : QString(); }},
             {temoins::Strafe, "Strafe en duel", [this] {
                  return autoStrafe_.load() ? QString("%1 %").arg(strafeForce_.load()) : QString(); }},
             {temoins::Changement, "Changement d'arme", [this] {
-                 return autoSwitch_.load() ? QString("≤ %1 balles").arg(switchAmmo_.load()) : QString(); }},
+                 return autoSwitch_.load() ? QString("compteur rouge") : QString(); }},
             {temoins::Posture, "Posture en duel", [this] {
                  const int pose = duelPose_.load();
                  return pose == 2 ? QString("Dropshot") : pose == 1 ? QString("Accroupi") : QString(); }},
@@ -3050,24 +3058,12 @@ public:
         switchCheck->setFocusPolicy(Qt::NoFocus);
         switchCheck->setToolTip("Ennemi vu, L2 ou R2 maintenu et chargeur presque vide : un appui sur Triangle / Y.\nLe rechargement automatique attend la fin du duel.");
         auto *switchLay = ui::card("Changer d'arme en duel", weaponTab, switchCheck);
-        auto *switchLbl = new QLabel(QString("Balles restantes : %1 ou moins").arg(switchAmmo_.load()), weaponSec);
+        auto *switchLbl = new QLabel("Quand le jeu affiche les balles en rouge.", weaponSec);
         switchLbl->setObjectName("muted");
+        switchLbl->setWordWrap(true);
         switchLay->addWidget(switchLbl);
-        auto *switchSlider = new QSlider(Qt::Horizontal, weaponSec);
-        switchSlider->setRange(0, 10);
-        switchSlider->setValue(switchAmmo_.load());
-        switchSlider->setFocusPolicy(Qt::NoFocus);
-        switchSlider->setEnabled(autoSwitch_.load());
-        switchLay->addWidget(switchSlider);
-        QObject::connect(switchSlider, &QSlider::valueChanged, this, [this, switchSlider, switchLbl](int v) {
-            switchAmmo_.store(v);
-            switchLbl->setText(QString("Balles restantes : %1 ou moins").arg(v));
-            if (!switchSlider->isSliderDown()) saveSettings();
-        });
-        QObject::connect(switchSlider, &QSlider::sliderReleased, this, [this]() { saveSettings(); });
-        QObject::connect(switchCheck, &QCheckBox::toggled, this, [this, switchSlider](bool checked) {
+        QObject::connect(switchCheck, &QCheckBox::toggled, this, [this](bool checked) {
             autoSwitch_.store(checked);
-            switchSlider->setEnabled(checked);
             saveSettings();
             logMessage(QString("[Arme] Changement d'arme en duel : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
         });
@@ -3471,7 +3467,6 @@ private:
         strafeForce_.store(std::clamp(s.value("aim/strafeForce", strafeForce_.load()).toInt(), 30, 100));
         strafeMs_.store(std::clamp(s.value("aim/strafeMs", strafeMs_.load()).toInt(), 150, 800));
         autoSwitch_.store(s.value("aim/autoSwitch", autoSwitch_.load()).toBool());
-        switchAmmo_.store(std::clamp(s.value("aim/switchAmmo", switchAmmo_.load()).toInt(), 0, 10));
         stickyLock_.store(s.value("aim/stickyLock", stickyLock_.load()).toBool());
         stickyForce_.store(std::clamp(s.value("aim/stickyForce", stickyForce_.load()).toInt(), 20, 90));
         temoinsOn_ = s.value("hud/temoins", temoinsOn_).toBool();
@@ -3552,7 +3547,6 @@ private:
         s.setValue("aim/strafeForce", strafeForce_.load());
         s.setValue("aim/strafeMs", strafeMs_.load());
         s.setValue("aim/autoSwitch", autoSwitch_.load());
-        s.setValue("aim/switchAmmo", switchAmmo_.load());
         s.setValue("aim/duelPose", duelPose_.load());
         s.setValue("aim/autoPing", autoPing_.load());
         s.setValue("hud/temoins", temoinsOn_);
@@ -4040,59 +4034,33 @@ private:
                 weaponName_ = name;
             }
             ammoSeen_.store(weaponOcr_.readAmmo(tessdata));
+            alerteSeen_.store(weaponOcr_.alerte());
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
         }
     }
 
-    // Affiche « RELOAD » quand les munitions passent sous le seuil (thread UI). La taille du chargeur est le
-    // plus grand nombre vu de façon stable avec l'arme en main.
+    // Chargeur bas = compteur rouge dans le jeu (thread UI) : déclenche RELOAD, rechargement et changement d'arme
     void updateReload() {
-        const int ammo = ammoSeen_.load();
+        const int vu = alerteSeen_.load();
         const QString name = readWeaponName();
         const auto now = std::chrono::steady_clock::now();
-        if (!name.isEmpty() && name != reloadWeapon_) { // nouvelle arme : l'ancien compte ne vaut plus
+        if (!name.isEmpty() && name != reloadWeapon_) { // nouvelle arme : l'état de l'ancienne ne vaut plus
             reloadWeapon_ = name;
-            weaponSince_ = now;
-            ammoStable_ = ammoCandidate_ = -1;
-            ammoConfirmed_.store(-1);
+            alerte_.store(0);
+            alerteCandidate_ = -1;
         }
-        if (ammo >= 0 && (ammo != ammoCandidate_ || reloadWeapon_ != ammoCandidateWeapon_)) {
-            ammoCandidate_ = ammo;
-            ammoCandidateWeapon_ = reloadWeapon_;
-            ammoSince_ = now;
-        }
-        // Deux lectures espacées avant d'y croire ; une seconde avant d'en faire la taille du chargeur
-        if (ammo >= 0 && now - ammoSince_ >= std::chrono::milliseconds(150)) ammoStable_ = ammo;
-        // Pour le changement d'arme : confirmation un peu plus longue, une fausse lecture ferait changer d'arme
-        if (ammo >= 0 && now - ammoSince_ >= std::chrono::milliseconds(250)) ammoConfirmed_.store(ammo);
-        // Taille mémorisée d'une session à l'autre, pour les armes enregistrées uniquement
-        auto it = magSize_.find(reloadWeapon_);
-        if (it == magSize_.end()) {
-            const int saved = reloadWeapon_.isEmpty()
-                                  ? 0
-                                  : QSettings(settingsFilePath(), QSettings::IniFormat).value("chargeurs/" + reloadWeapon_).toInt();
-            it = magSize_.emplace(reloadWeapon_, saved).first;
-        }
-        int &capacity = it->second;
-        // Taille apprise seulement si le nom est lisible et l'arme établie : sinon les balles d'une autre arme
-        // pourraient lui être attribuées
-        if (!name.isEmpty() && now - weaponSince_ >= std::chrono::milliseconds(1500) && ammo > capacity &&
-            now - ammoSince_ >= std::chrono::seconds(1)) {
-            capacity = ammo;
-            if (magStore_.contains(reloadWeapon_)) {
-                QSettings(settingsFilePath(), QSettings::IniFormat).setValue("chargeurs/" + reloadWeapon_, capacity);
-            }
+        // Même couleur pendant 0,2 s avant d'y croire ; illisible : on garde le dernier état connu
+        if (vu != alerteCandidate_) {
+            alerteCandidate_ = vu;
+            alerteSince_ = now;
+        } else if (vu >= 0 && now - alerteSince_ >= std::chrono::milliseconds(200)) {
+            alerte_.store(vu);
         }
 
-        const bool below = noticeCfg_.reload && !recoilRecorder_.active() && capacity > 0 && ammoStable_ >= 0 &&
-                           ammoStable_ * 100 <= capacity * noticeCfg_.reloadPct;
-        // Sous le seuil pendant 0,3 s avant d'y croire : écarte une lecture fausse d'un instant
-        if (!below) belowSince_ = {};
-        else if (belowSince_ == std::chrono::steady_clock::time_point{}) belowSince_ = now;
-        const bool low = below && now - belowSince_ >= std::chrono::milliseconds(300);
+        const bool low = noticeCfg_.reload && !recoilRecorder_.active() && alerte_.load() == 1;
         if (!low) reloadLowSince_ = {};
         else if (reloadLowSince_ == std::chrono::steady_clock::time_point{}) {
-            reloadLowSince_ = now; // seuil tout juste atteint : un seul signal
+            reloadLowSince_ = now; // le compteur vient de passer au rouge : un seul signal
             if (noticeCfg_.reloadSound) sound::play(noticeCfg_.soundKind, noticeCfg_.soundVolume);
         }
 
@@ -4110,24 +4078,14 @@ private:
         }
         reloadActive_ = low;
 
-        // Auto-reload vers le GPC : actif uniquement si coché, compteur lisible et seuil atteint
-        const bool autoRel = low && noticeCfg_.autoReload && ammo >= 0 && !stickCalibrator_.active();
+        // Auto-reload vers le GPC : actif uniquement si coché et compteur rouge lu à l'instant
+        const bool autoRel = low && noticeCfg_.autoReload && vu == 1 && !stickCalibrator_.active();
         autoReloadSignal_.store(autoRel);
-        if (autoRel && !autoReloadWasLow_) {
-            logMessage(QString("[Reload] Seuil atteint (%1/%2) -> auto-reload envoye au GPC")
-                           .arg(ammoStable_)
-                           .arg(capacity));
-        }
+        if (autoRel && !autoReloadWasLow_) logMessage("[Reload] Compteur rouge -> auto-reload envoye au GPC");
         autoReloadWasLow_ = autoRel;
     }
 
     // Le RELOAD a son propre emplacement : il s'affiche en même temps que les autres messages
-    void forgetMagSizes() {
-        magSize_.clear();
-        QSettings(settingsFilePath(), QSettings::IniFormat).remove("chargeurs");
-        logMessage("[Affichage] Tailles de chargeur oubliées");
-    }
-
     void showReload(int ms) {
         QImage img = messageImage("RELOAD", noticeCfg_.reloadSize, noticeCfg_.opacity);
         {
@@ -4679,6 +4637,7 @@ private:
     void workerLoop() {
         std::unique_ptr<Yolo> yoloBody;
         std::unique_ptr<Yolo> yoloTag;
+        DetecteurProche detecteurProche; // coup de couteau seulement
         GameProfile activeProfile = games_.empty() ? getSupportedGames()[0] : games_[0];
 
         auto loadGameModels = [&](int gameIdx, bool applyProfileDefaults) -> bool {
@@ -4687,6 +4646,7 @@ private:
             if (activeProfile.logic == GameLogicMode::FortnitePending || activeProfile.bodyVam.empty()) {
                 yoloBody.reset();
                 yoloTag.reset();
+                detecteurProche.decharger();
                 yoloFpsAtomic_.store(0.0);
                 {
                     std::lock_guard<std::mutex> verrou(mutex_);
@@ -4716,14 +4676,14 @@ private:
                     activeProfile.tagRel.c_str(),
                     MODEL_TAG);
 
-                if (demarrage_ == Demarrage::EnCours) annonce("Chargement du modèle de reconnaissance 1...");
+                if (demarrage_ == Demarrage::EnCours) annonce("Chargement du module Horus...");
                 auto newBody = std::make_unique<Yolo>(bodyModelPath, kModelSize);
                 newBody->seuil = activeProfile.confBody;
                 newBody->classePersonne = 0;
                 newBody->classeTagAllie = -1;
                 newBody->classeTagEnnemi = -1;
 
-                if (demarrage_ == Demarrage::EnCours) annonce("Chargement du modèle de reconnaissance 2...");
+                if (demarrage_ == Demarrage::EnCours) annonce("Chargement du module Thot...");
                 auto newTag = std::make_unique<Yolo>(tagModelPath, kModelSize);
                 // Seuil bas côté NMS, filtrage par hystérésis (kConfNametag / kConfTagMaintain) côté tracking
                 newTag->seuil = std::min(activeProfile.confTag, kConfTagMaintain);
@@ -4733,6 +4693,16 @@ private:
 
                 yoloBody = std::move(newBody);
                 yoloTag = std::move(newTag);
+                // Facultatif : sans lui, le couteau se contente du modèle de corps
+                const auto proche = getExecutableDir() / "models" / "melee.vam";
+                if (std::filesystem::exists(proche)) {
+                    if (demarrage_ == Demarrage::EnCours) annonce("Chargement du module Sekhmet...");
+                    try {
+                        detecteurProche.charger(proche.u8string());
+                    } catch (const std::exception &e) {
+                        logMessage(QString("[Couteau] Detecteur proche indisponible : %1").arg(e.what()));
+                    }
+                }
                 if (applyProfileDefaults) {
                     tagOffsetYPx_.store(activeProfile.defaultOffsetYPx);
                 }
@@ -4755,13 +4725,15 @@ private:
         try {
             const cv::Mat imageVide = cv::Mat::zeros(kModelSize, kModelSize, CV_8UC3);
             if (yoloBody) {
-                annonce("Préparation du modèle de reconnaissance 1...");
+                annonce("Préparation du module Horus...");
                 yoloBody->detecte(imageVide);
             }
             if (yoloTag) {
-                annonce("Préparation du modèle de reconnaissance 2...");
+                annonce("Préparation du module Thot...");
                 yoloTag->detecte(imageVide);
             }
+            annonce("Préparation du module Sekhmet...");
+            detecteurProche.preparer();
         } catch (const std::exception &e) {
             logMessage(QString("[IA] Preparation GPU impossible : %1").arg(e.what()));
         }
@@ -4915,8 +4887,11 @@ private:
         std::chrono::steady_clock::time_point fireUntil{};
         int meleeHits = 0;
         std::chrono::steady_clock::time_point meleeHoldUntil{};
+        std::chrono::steady_clock::time_point ennemiColle{}; // dernière fois qu'un ennemi était à portée de lame
+        bool coupDonne = false;                              // un seul coup tant qu'il reste à portée
         std::chrono::steady_clock::time_point strafeUntil{};
         std::chrono::steady_clock::time_point duelUntil{};
+
         std::chrono::steady_clock::time_point pingUntil{}, pingNext{};
         int pingVues = 0; // images de suite avec le viseur sur l'ennemi
         std::chrono::steady_clock::time_point dropUntil{}; // ennemi assez près pour le dropshot
@@ -5050,7 +5025,12 @@ private:
 
             // Zone du nom d'arme gardée pour l'OCR (copie 2 fois par seconde, lecture à la demande)
             gps_.offrir(slot.data, frameW, frameH, slot.isNv12);
-            weaponOcr_.offer(slot.isNv12 ? cv::Mat(frameH, frameW, CV_8UC1, const_cast<uint8_t *>(slot.data.data)) : slot.data);
+            if (slot.isNv12) {
+                weaponOcr_.offer(cv::Mat(frameH, frameW, CV_8UC1, const_cast<uint8_t *>(slot.data.data), slot.data.step),
+                                 cv::Mat(frameH / 2, frameW / 2, CV_8UC2, const_cast<uint8_t *>(slot.data.ptr(frameH)), slot.data.step));
+            } else {
+                weaponOcr_.offer(slot.data);
+            }
 
             // Enregistrement du recul : mesure sur l'image native, indépendante du mode ROI / FULL
             if (recoilRecorder_.active()) {
@@ -5879,7 +5859,7 @@ private:
                 // En duel avec le changement d'arme actif, on ne recharge pas
                 const double recharger = (!recording && !calibrating && autoReloadSignal_.load() &&
                                           !(autoSwitch_.load() && duel)) ? 1.0 : 0.0;
-                // Spam coup de couteau auto R3 (toujours, ou uniquement si L2 maintenu)
+                // Un coup de couteau auto R3 (toujours, ou uniquement si L2 maintenu)
                 // Inspecte directement TOUS les corps détectés sur la frame (y compris si le tag est hors ROI ou caché par un autre ennemi)
                 const bool meleeAllowed = autoMeleeEnabled_.load() && trackingActif_.load() && !recording && !calibrating;
                 if (!meleeAllowed) {
@@ -5892,8 +5872,13 @@ private:
                     float bestCloseConf = 0.0f;
                     double bestClosePct = 0.0;
 
+                    const bool enDuelTag = trackFresh && !heldEnemyTags.empty();
                     auto evalCloseRect = [&](const cv::Rect2d &rc, double estTall, float conf) {
-                        if (rc.width < frameW * 0.07 || rc.height < frameH * 0.18) return;
+                        if (rc.width < frameW * 0.22 || rc.height < frameH * 0.18) return; // à portée de lame, un ennemi est large
+                        // Un ennemi debout devant a la tête au-dessus du viseur : tes bras et ton arme, non
+                        if (rc.y > cy0) return;
+                        // Sans nom d'ennemi vu à l'instant, il faut une détection sûre
+                        if (!enDuelTag && conf < 0.55f) return;
                         // Si le bas de la boîte est coupé par l'arme ou le bas de l'écran, la largeur révèle la vraie proximité
                         const bool cutLow = (rc.y + rc.height >= frameH * 0.62);
                         double effH = std::max(rc.height, estTall);
@@ -5901,8 +5886,8 @@ private:
                             effH = std::max(effH, rc.width * 2.2);
                         }
                         if (effH < minH) return;
-                        const bool inFront = cx0 >= (rc.x - 110.0) &&
-                                             cx0 <= (rc.x + rc.width + 110.0) &&
+                        const bool inFront = cx0 >= (rc.x - 60.0) &&
+                                             cx0 <= (rc.x + rc.width + 60.0) &&
                                              cy0 >= (rc.y - 100.0) &&
                                              cy0 <= (rc.y + rc.height + 130.0);
                         if (!inFront) return;
@@ -5912,7 +5897,15 @@ private:
                     };
 
                     for (const auto &o : frameBodyObjs) {
-                        if (o.type != KindObjet::Personne || o.confiance < 0.45f) continue;
+                        if (o.type != KindObjet::Personne || o.confiance < 0.50f) continue;
+                        if (isAllyByTag(o.rectangle)) continue;
+                        evalCloseRect(cv::Rect2d(o.rectangle.x, o.rectangle.y, o.rectangle.width, o.rectangle.height),
+                                      0.0, o.confiance);
+                    }
+                    // À bout portant le modèle de corps perd l'ennemi : le détecteur généraliste prend le relais
+                    detecteurProche.offrir(slot.data, slot.isNv12);
+                    const std::vector<Objet> proches = detecteurProche.lire();
+                    for (const auto &o : proches) {
                         if (isAllyByTag(o.rectangle)) continue;
                         evalCloseRect(cv::Rect2d(o.rectangle.x, o.rectangle.y, o.rectangle.width, o.rectangle.height),
                                       0.0, o.confiance);
@@ -5921,13 +5914,17 @@ private:
                         evalCloseRect(bestBodyRect, bodyTall, 0.70f);
                     }
 
+                    // Réarmé seulement après une seconde sans ennemi à portée : tant pis si le coup a raté
+                    if (closeEnemySeen) ennemiColle = nowFire;
+                    else if (nowFire - ennemiColle >= std::chrono::seconds(1)) coupDonne = false;
                     if (closeEnemySeen) {
-                        meleeHits = std::min(10, meleeHits + ((bestCloseConf >= 0.55f) ? 2 : 1));
-                        if (meleeHits >= 2) {
-                            meleeHoldUntil = nowFire + std::chrono::milliseconds(250);
+                        meleeHits = std::min(10, meleeHits + 1);
+                        if (meleeHits >= 2 && !coupDonne) { // deux images de suite
+                            coupDonne = true;
+                            meleeHoldUntil = nowFire + std::chrono::milliseconds(120); // juste le temps d'un appui
                             if (nowFire - lastMeleeLog >= std::chrono::seconds(1)) {
                                 lastMeleeLog = nowFire;
-                                logMessage(QString("[Couteau] Ennemi tres proche (%1% ecran, conf=%2) -> spam R3")
+                                logMessage(QString("[Couteau] Ennemi tres proche (%1% ecran, conf=%2) -> un coup R3")
                                                .arg(int(std::round(bestClosePct)))
                                                .arg(bestCloseConf, 0, 'f', 2));
                             }
@@ -5956,7 +5953,6 @@ private:
                 wasCalibrating = calibrating;
                 // Tous les oui/non tiennent dans un seul mot (poids définis dans titan_hid.hpp)
                 const bool enDuel = duel && !meleeActive;
-                const int balles = ammoConfirmed_.load();
                 int etats = 0;
                 if (rapide > 0.0) etats |= titan::kTirRapide;
                 if (fire) etats |= titan::kTirAuto;
@@ -5982,7 +5978,7 @@ private:
                     dropUntil = nowFire + std::chrono::milliseconds(300);
                 }
                 if (duelPose_.load() == 2 && nowFire < dropUntil) etats |= titan::kAllonge;
-                if (autoSwitch_.load() && balles <= switchAmmo_.load()) etats |= titan::kPresqueVide; // -1 = illisible
+                if (autoSwitch_.load() && alerte_.load() == 1) etats |= titan::kPresqueVide;
                 // Ping : le jeu marque ce qui est sous le viseur, il faut donc être dessus (3 images de suite)
                 const bool surEnnemi =
                     trackFresh && ((bestHasBodyBox && bestBodyRect.contains(cv::Point2d(cx0, cy0))) ||
@@ -6314,14 +6310,12 @@ private:
     QString weaponName_; // dernier nom lu à l'écran
     std::atomic<int> ammoSeen_{-1}; // munitions lues à l'écran, -1 si illisible
     // Suivi du message RELOAD (thread UI)
-    QString reloadWeapon_, ammoCandidateWeapon_;
-    int ammoCandidate_ = -1, ammoStable_ = -1;
-    std::chrono::steady_clock::time_point ammoSince_{};
-    std::map<QString, int> magSize_;
-    WeaponStore magStore_{QString::fromStdString((getExecutableDir() / "recoil" / "armes.json").u8string())};
+    QString reloadWeapon_;
+    int alerteCandidate_ = -1;
+    std::chrono::steady_clock::time_point alerteSince_{};
+    std::atomic<int> alerteSeen_{-1}; // couleur du compteur : 1 rouge, 0 blanc, -1 illisible
     QTimer *reloadOffTimer_ = nullptr;
     bool reloadActive_ = false; // chargeur sous le seuil au passage précédent
-    std::chrono::steady_clock::time_point weaponSince_{}, belowSince_{};
     bool autoReloadWasLow_ = false;
     std::atomic<bool> autoReloadSignal_{false}; // 1.0 envoyé au GPC quand auto-reload actif et seuil atteint
     std::chrono::steady_clock::time_point reloadLowSince_{};
@@ -6335,8 +6329,7 @@ private:
     std::atomic<bool> autoMeleeEnabled_{false}; // Coup de couteau automatique (R3) sur ennemi très proche
     std::atomic<int> autoMeleeHeightPct_{42};   // Hauteur mini de l'ennemi en % de l'écran (25..75%)
     std::atomic<bool> autoSwitch_{false};       // Changement d'arme en duel quand le chargeur est presque vide
-    std::atomic<int> switchAmmo_{3};            // Balles restantes qui déclenchent le changement (0..10)
-    std::atomic<int> ammoConfirmed_{-1};        // Dernier compte de balles fiable, -1 si inconnu
+    std::atomic<int> alerte_{0};                // 1 = chargeur bas (dernier état fiable)
     std::atomic<int> duelPose_{0};              // Posture en duel : 0 = aucune, 1 = accroupi, 2 = allongé
     std::atomic<int> dropMinPct_{30};           // Hauteur mini de l'ennemi pour s'allonger (% écran, 0 = toujours)
     std::atomic<int> dropMaxPct_{70};           // Au-delà, l'ennemi est trop près pour s'allonger (100 = sans limite)

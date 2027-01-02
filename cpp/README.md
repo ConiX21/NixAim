@@ -27,6 +27,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 .\lancer.bat
 ```
 
+## Module Sekhmet (couteau à bout portant)
+Facultatif : un modèle généraliste qui reconnaît un ennemi collé au joueur. Les modèles n'étant pas dans git,
+il se crée une fois sur chaque installation :
+
+1. exporter `yolo26m.pt` en ONNX 640 x 640 à taille fixe : `yolo export model=yolo26m.pt format=onnx imgsz=640` ;
+2. le chiffrer : `build/pack_models.exe yolo26m.onnx build/models/melee.vam`.
+
+Sans ce fichier, le couteau automatique utilise seulement le modèle de corps.
+
 ## Raccourcis clavier
 - `1` à `4` : Profils de vue (tout, sans logs, jeu seul, plein écran)
 - `H` : Afficher / masquer le HUD

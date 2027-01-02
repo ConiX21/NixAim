@@ -48,6 +48,9 @@ public:
         aide->setObjectName("muted");
         aide->setWordWrap(true);
         lay->addWidget(aide);
+        etat_ = new QLabel(this);
+        etat_->setWordWrap(true);
+        lay->addWidget(etat_);
         check("Chemin sur la mini-carte", cfg_.trace, lay);
         check("Flèches 3D", cfg_.fleches, lay);
 
@@ -83,6 +86,7 @@ public:
     }
 
     QWidget *titleSwitch() const { return switch_; }
+    void montrerEtat(const QString &texte) { etat_->setText(texte); }
     const GpsConfig &config() const { return cfg_; }
 
 private:
@@ -173,4 +177,5 @@ private:
     Changed changed_;
     GpsConfig cfg_;
     QCheckBox *switch_ = nullptr;
+    QLabel *etat_ = nullptr;
 };

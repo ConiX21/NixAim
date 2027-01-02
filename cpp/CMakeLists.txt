@@ -33,6 +33,7 @@ add_executable(VectorAim
     src/splash.hpp
     src/cursor_hide.hpp
     src/temoins.hpp
+    src/melee_detector.hpp
     src/etat_panel.hpp
     src/gps.hpp
     src/gps_panel.hpp

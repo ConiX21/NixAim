@@ -15,7 +15,8 @@ fix32 avant = 0.0;       // etat de ma_gachette au tour precedent
 fix32 auto_tir = 0.0; // 1 = tir automatique en cours (L2 maintenu)
 fix32 recharger = 0.0;       // 1 = seuil munitions atteint, VectorAim demande un rechargement
 fix32 avant_recharger = 0.0; // etat precedent pour ne declencher qu'un seul appui court
-fix32 couteau = 0.0;         // 1 = spam couteau auto (toujours), 2 = uniquement si L2 maintenu
+fix32 couteau = 0.0;         // 1 = coup de couteau auto (toujours), 2 = uniquement si L2 maintenu
+fix32 coup_donne = 0.0;      // 1 = R3 deja envoye pour la demande en cours
 fix32 demande_couteau = 0.0; // temoin actif tant que VectorAim demande le couteau (securise par CouteauActif)
 fix32 strafe_force = 0.0; // auto-strafe : amplitude du stick gauche demandee par VectorAim
 fix32 strafe_pas   = 0.0; // duree de chaque cote, en pas de 50 ms
@@ -75,9 +76,9 @@ combo Allonger {
     set_val(BUTTON_15, 0.0);
 }
 
-// Fin du duel : Croix / A (BUTTON_16) pour se relever, apres un court delai
+// Tir arrete : Croix / A (BUTTON_16) pour se relever, apres un court delai (ecart entre deux rafales)
 combo Relever {
-    wait(700);
+    wait(300);
     set_val(BUTTON_16, 100.0);
     wait(80);
     set_val(BUTTON_16, 0.0);
@@ -100,7 +101,7 @@ combo Couteau {
     wait(90);
 }
 
-// Securite : coupe le spam couteau si aucun paquet VectorAim n'arrive pendant 220 ms
+// Securite : annule la demande de couteau si aucun paquet VectorAim n'arrive pendant 220 ms
 combo CouteauActif {
     demande_couteau = couteau;
     wait(220);
@@ -254,7 +255,7 @@ main {
             combo_restart(Recharger);
         }
         avant_recharger = recharger;
-        // Coup de couteau automatique (R3 / BUTTON_6) : actif en continu tant que l'ennemi reste a portee
+        // Coup de couteau automatique (R3 / BUTTON_6) : un seul appui par ennemi a portee
         if (couteau > 0.0) {
             demande_couteau = couteau;
             combo_restart(CouteauActif);
@@ -291,13 +292,18 @@ main {
         }
     }
 
-    // Spam R3 PRIORITAIRE sur le tir (execute apres TirRapide / auto_tir pour ne jamais etre ecrase par R2)
+    // Couteau PRIORITAIRE sur le tir (execute apres TirRapide / auto_tir pour ne jamais etre ecrase par R2)
+    // Un seul appui par demande : pas de repetition tant qu'elle dure
     if (demande_couteau == 1.0 || (demande_couteau == 2.0 && get_actual(BUTTON_8) > 0.0)) {
-        combo_stop(TirRapide);
-        set_val(BUTTON_5, 0.0);
-        combo_run(Couteau);
+        if (coup_donne == 0.0) {
+            coup_donne = 1.0;
+            combo_restart(Couteau);
+        }
     } else {
-        combo_stop(Couteau);
+        coup_donne = 0.0;
+    }
+    if (combo_running(Couteau)) {
+        combo_stop(TirRapide); // le couteau passe avant le tir
     }
 
     // Changement d'arme en duel : seulement si tu vises ou tires (L2, R2 ou tir auto)
@@ -310,16 +316,16 @@ main {
         combo_restart(ChangerArme);
     }
 
-    // Posture en duel : baisse des que tu tires sur un ennemi vu, releve quand le duel est fini
+    // Posture en duel : baisse des que tu tires sur un ennemi vu, releve des que tu ne tires plus
     if (get_actual(BUTTON_15) > 0.0 || get_actual(BUTTON_16) > 0.0) {
         pose_faite = 0.0; // tu geres toi-meme ta posture
         combo_stop(Accroupir);
         combo_stop(Allonger);
         combo_stop(Relever);
     }
-    if (duel_actif == 1.0) {
-        combo_stop(Relever);
-        if (pose_mode > 0.0 && pose_faite == 0.0 && (ma_gachette == 1.0 || auto_tir == 1.0)) {
+    if (ma_gachette == 1.0 || auto_tir == 1.0) {
+        combo_stop(Relever); // on reste baisse tant que ca tire
+        if (duel_actif == 1.0 && pose_mode > 0.0 && pose_faite == 0.0) {
             pose_faite = 1.0;
             couche = 0.0;
             if (pose_mode == 2.0) {

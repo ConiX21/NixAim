@@ -19,7 +19,7 @@ void WeaponOcr::setZone(int x, int y, int w) {
     ammo_.release();
 }
 
-void WeaponOcr::offer(const cv::Mat &frame) {
+void WeaponOcr::offer(const cv::Mat &frame, const cv::Mat &couleur) {
     if (frame.empty()) return;
     const auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mutex_);
@@ -29,10 +29,23 @@ void WeaponOcr::offer(const cv::Mat &frame) {
                          cv::Rect(0, 0, frame.cols, frame.rows);
     if (roi.width < 8 || roi.height < 8) return;
     frame(roi).copyTo(crop_);
-    const cv::Rect counter = cv::Rect(frame.cols * std::max(0, x_ - 10) / 1920, frame.rows * std::max(0, y_ - 45) / 1080,
-                                      frame.cols * 120 / 1920, frame.rows * 45 / 1080) &
+    const cv::Rect counter = cv::Rect(frame.cols * std::max(0, x_ - 50) / 1920, frame.rows * std::max(0, y_ - 45) / 1080,
+                                      frame.cols * 160 / 1920, frame.rows * 45 / 1080) &
                              cv::Rect(0, 0, frame.cols, frame.rows);
-    if (counter.width >= 8 && counter.height >= 8) frame(counter).copyTo(ammo_);
+    if (counter.width >= 8 && counter.height >= 8) {
+        // Le compteur est gardé en couleur : le rouge signale un chargeur bas
+        if (couleur.empty()) {
+            frame(counter).copyTo(ammo_);
+        } else {
+            // La couleur NV12 est partagée par blocs de 2 x 2 : on convertit un cadre pair, puis on recadre
+            const int x = counter.x & ~1, y = counter.y & ~1;
+            const cv::Rect pair(x, y, (counter.br().x - x + 1) & ~1, (counter.br().y - y + 1) & ~1);
+            cv::Mat bgr;
+            cv::cvtColorTwoPlane(frame(pair), couleur(cv::Rect(x / 2, y / 2, pair.width / 2, pair.height / 2)), bgr,
+                                 cv::COLOR_YUV2BGR_NV12);
+            bgr(counter - pair.tl()).copyTo(ammo_);
+        }
+    }
     stamp_ = now;
 }
 
@@ -151,13 +164,15 @@ int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
     cv::Mat crop;
     {
         std::lock_guard<std::mutex> lk(mutex_);
-        if (ammo_.empty() || std::chrono::steady_clock::now() - stamp_ > std::chrono::seconds(2)) return -1;
+        if (ammo_.empty() || std::chrono::steady_clock::now() - stamp_ > std::chrono::seconds(2)) return lastAlerte_ = -1;
         crop = ammo_.clone();
     }
     if (sameImage(crop, seenAmmo_)) return lastAmmo_;
     if (!ensureApi(tessdata)) return -1;
     seenAmmo_ = crop.clone();
-    lastAmmo_ = -1;
+    lastAmmo_ = lastAlerte_ = -1;
+    const cv::Mat teintes = crop.channels() == 1 ? cv::Mat() : crop.clone();
+    int rouge = -1;
     // Canal le plus lumineux : un compteur rouge (chargeur presque vide) reste visible
     if (crop.channels() != 1) {
         std::vector<cv::Mat> ch;
@@ -165,14 +180,19 @@ int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
         crop = cv::max(ch[0], cv::max(ch[1], ch[2]));
     }
     const double scale = crop.rows / 45.0;
+    // Deux filtrages différents doivent donner le même nombre : sur un fond clair, une lecture seule
+    // invente parfois un chiffre (« 4 » pour « 30 ») ; mieux vaut alors ne rien conclure
+    const auto lire = [&](int taille) -> int {
     cv::Mat hat, bin;
-    const int k = std::max(3, static_cast<int>(15 * scale) | 1);
+    const int k = std::max(3, static_cast<int>(taille * scale) | 1);
     cv::morphologyEx(crop, hat, cv::MORPH_TOPHAT, cv::getStructuringElement(cv::MORPH_RECT, {k, k}));
     // Le compteur suit les mouvements de l'arme et peut déborder à droite de sa case habituelle : la marge
     // ajoutée ne sert qu'à le compléter, le contraste se mesure sur la case habituelle.
-    const int usual = std::min(hat.cols, static_cast<int>(80 * scale));
+    // Marge à gauche : l'arme qui bouge décale le compteur, et « 31 » amputé de son 3 se lisait « 1 »
+    const int marge = std::min(hat.cols - 1, static_cast<int>(40 * scale));
+    const int usual = std::min(hat.cols, marge + static_cast<int>(80 * scale));
     double strongest = 0.0;
-    cv::minMaxLoc(hat.colRange(0, usual), nullptr, &strongest);
+    cv::minMaxLoc(hat.colRange(marge, usual), nullptr, &strongest);
     if (strongest < 20.0) return -1;
     // Deux seuils : le strict écarte les zéros de tête très pâles, le souple rattrape les fonds clairs
     cv::Mat labels, stats, centroids;
@@ -193,12 +213,20 @@ int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
             // Un grand espace après le nombre annonce la réserve ; hors de la case habituelle, seul un
             // chiffre collé au précédent compte
             const bool apart = !box.empty() && r.x - (box.x + box.width) > 11 * scale;
-            if (apart && box.x + box.width >= usual / 2) break;
+            if (apart && box.x + box.width >= (marge + usual) / 2) break;
+            if (apart) { // tache isolée dans la marge de gauche : le nombre commence plus loin
+                clean.setTo(0);
+                box = cv::Rect();
+            }
             if (r.x >= usual && (box.empty() || apart)) break;
             clean.setTo(255, labels == label);
             box = box.empty() ? r : (box | r);
         }
         if (box.empty()) continue;
+        if (!teintes.empty()) { // couleur des chiffres retenus, et d'eux seuls
+            const cv::Scalar m = cv::mean(teintes, clean);
+            rouge = m[2] > 130 && m[2] > 1.25 * m[1] && m[2] > 1.2 * m[0];
+        }
         cv::Mat digits = 255 - clean(box);
         const double zoom = 64.0 / digits.rows;
         cv::resize(digits, digits, cv::Size(), zoom, zoom, cv::INTER_CUBIC);
@@ -213,7 +241,14 @@ int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
         for (const char *p = raw.get(); *p; ++p) {
             if (std::isdigit(static_cast<unsigned char>(*p))) out += *p;
         }
-        if (!out.empty() && out.size() <= 3) return lastAmmo_ = std::stoi(out);
+        if (!out.empty() && out.size() <= 3) return std::stoi(out);
     }
     return -1;
+    };
+    const int large = lire(15);
+    const int couleurLarge = rouge;
+    lastAmmo_ = (large >= 0 && lire(9) == large) ? large : -1;
+    // La couleur n'est crue que si le même nombre a été lu : un objet rouge du décor n'est pas un compteur
+    if (lastAmmo_ >= 0 && rouge == couleurLarge) lastAlerte_ = rouge;
+    return lastAmmo_;
 }

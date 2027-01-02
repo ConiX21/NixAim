@@ -18,7 +18,8 @@ public:
     ~WeaponOcr();
 
     // Thread de traitement : garde une copie de la zone du nom (image native grise ou BGR).
-    void offer(const cv::Mat &frame);
+    // `couleur` : plan UV d'une image NV12, dont `frame` est alors le plan Y.
+    void offer(const cv::Mat &frame, const cv::Mat &couleur = {});
 
     // Zone lue, en repère 1920x1080 (hauteur fixe 32).
     void setZone(int x, int y, int w);
@@ -29,6 +30,9 @@ public:
     // Même thread que read() : munitions du chargeur (compteur au-dessus du nom), -1 si illisible.
     int readAmmo(const std::filesystem::path &tessdata);
 
+    // Après readAmmo : 1 si le jeu affiche le compteur en rouge (chargeur bas), 0 s'il est blanc, -1 si illisible
+    int alerte() const { return lastAlerte_; }
+
 private:
     std::mutex mutex_;
     cv::Mat crop_, ammo_;
@@ -37,7 +41,7 @@ private:
     // Dernière zone reconnue et son résultat : réutilisé tant que l'image n'a pas changé
     cv::Mat seenName_, seenAmmo_;
     std::string lastName_;
-    int lastAmmo_ = -1;
+    int lastAmmo_ = -1, lastAlerte_ = -1;
     bool ensureApi(const std::filesystem::path &tessdata);
     std::unique_ptr<tesseract::TessBaseAPI> api_;
 };

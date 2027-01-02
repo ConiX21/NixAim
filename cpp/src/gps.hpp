@@ -33,8 +33,9 @@ struct Resultat {
     int cote = 0;      // -1 gauche, 0 devant, 1 droite
     int rues = 0;      // rues à laisser passer avant de tourner
     int biais = 0;     // « devant » : inclinaison vers l'ennemi, en degrés (- = gauche)
+    int force = 100;   // opacité en % : baisse quand l'ennemi n'est plus que mémorisé
     bool operator==(const Resultat &o) const {
-        return valide == o.valide && cote == o.cote && rues == o.rues && std::abs(biais - o.biais) < 8;
+        return valide == o.valide && cote == o.cote && rues == o.rues && std::abs(biais - o.biais) < 8 && std::abs(force - o.force) < 5;
     }
 };
 
@@ -42,12 +43,15 @@ inline cv::Mat noyau(int n) { return cv::getStructuringElement(cv::MORPH_ELLIPSE
 
 // Zones praticables : ni contour de bâtiment, ni toit, ni extérieur de la carte
 inline cv::Mat rues(const cv::Mat &bgr) {
-    cv::Mat gris, hsv, murs, flou, toit, hors;
+    cv::Mat gris, hsv, murs, flou, grain, toit, hors;
     cv::cvtColor(bgr, gris, cv::COLOR_BGR2GRAY);
     cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
     cv::dilate(gris > 125, murs, cv::Mat::ones(3, 3, CV_8U));
     cv::medianBlur(gris, flou, 9);
-    cv::morphologyEx(flou > 72, toit, cv::MORPH_OPEN, noyau(13));
+    // Un toit est clair ET hachuré : certaines rues sont aussi claires, mais lisses
+    cv::Laplacian(gris, grain, CV_32F);
+    cv::boxFilter(cv::abs(grain), grain, -1, {9, 9});
+    cv::morphologyEx((flou > 72) & (grain > 22), toit, cv::MORPH_OPEN, noyau(13));
     cv::Mat a, b;
     cv::inRange(hsv, cv::Scalar(0, 56, 26), cv::Scalar(18, 255, 255), a);
     cv::inRange(hsv, cv::Scalar(165, 56, 26), cv::Scalar(180, 255, 255), b);
@@ -56,11 +60,14 @@ inline cv::Mat rues(const cv::Mat &bgr) {
     return ~(murs | toit | hors);
 }
 
-// Losanges jaunes placés devant le joueur, à l'intérieur de la mini-carte
-inline std::vector<cv::Point> ennemis(const cv::Mat &bgr) {
+// Devant le joueur, à l'intérieur de la mini-carte
+inline bool devant(cv::Point p) { return p.x > kBord && p.x < kN - kBord && p.y > kBord && p.y < kCy - 15; }
+
+// Losanges jaunes à l'intérieur de la mini-carte (les marques collées au bord sont ignorées)
+inline std::vector<cv::Point> losanges(const cv::Mat &bgr) {
     cv::Mat hsv, jaune, labels, stats, centres;
     cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
-    cv::inRange(hsv, cv::Scalar(20, 171, 191), cv::Scalar(35, 255, 255), jaune);
+    cv::inRange(hsv, cv::Scalar(22, 85, 185), cv::Scalar(36, 255, 255), jaune);
     const int n = cv::connectedComponentsWithStats(jaune, labels, stats, centres);
     std::vector<cv::Point> out;
     for (int k = 1; k < n; ++k) {
@@ -68,9 +75,45 @@ inline std::vector<cv::Point> ennemis(const cv::Mat &bgr) {
         if (aire < 30 || aire > 250 || stats.at<int>(k, cv::CC_STAT_WIDTH) > 20 ||
             stats.at<int>(k, cv::CC_STAT_HEIGHT) > 20) continue;
         const cv::Point p(int(centres.at<double>(k, 0)), int(centres.at<double>(k, 1)));
-        if (p.x > kBord && p.x < kN - kBord && p.y > kBord && p.y < kCy - 15) out.push_back(p);
+        if (p.x > kBord && p.x < kN - kBord && p.y > kBord && p.y < kN - kBord) out.push_back(p);
     }
     return out;
+}
+
+// Déplace des points de la carte d'avant vers la carte actuelle : elle tourne autour du joueur et glisse
+// sous lui. Faux si les deux images ne se correspondent pas assez.
+inline bool suivre(const cv::Mat &avant, const cv::Mat &apres, std::vector<cv::Point> &pts) {
+    const auto traits = [](const cv::Mat &bgr) {
+        cv::Mat g, f;
+        cv::cvtColor(bgr, g, cv::COLOR_BGR2GRAY);
+        cv::Mat(g > 125).convertTo(f, CV_32F, 1.0 / 255);
+        cv::GaussianBlur(f, f, {5, 5}, 0);
+        return f;
+    };
+    const cv::Mat a = traits(avant), b = traits(apres);
+    const cv::Point2f centre(kCx, kCy);
+    cv::Mat fenetre;
+    cv::createHanningWindow(fenetre, a.size(), CV_32F);
+    // La rotation autour du joueur devient un simple glissement en coordonnées polaires. Rotation et
+    // glissement se gênent : on les estime à tour de rôle
+    cv::Mat pa, pb, rot, tourne;
+    cv::warpPolar(a, pa, {128, 360}, centre, 120, cv::WARP_POLAR_LINEAR);
+    cv::Point2d glisse(0, 0);
+    double sur = 0.0;
+    for (int tour = 0; tour < 4; ++tour) {
+        cv::warpPolar(b, pb, {128, 360}, centre + cv::Point2f(glisse), 120, cv::WARP_POLAR_LINEAR);
+        const double angle = cv::phaseCorrelate(pa, pb).y; // degrés, sens horaire
+        rot = cv::getRotationMatrix2D(centre, -angle, 1.0);
+        cv::warpAffine(a, tourne, rot, a.size());
+        glisse = cv::phaseCorrelate(tourne, b, fenetre, &sur);
+    }
+    if (sur < 0.12) return false;
+    for (auto &p : pts) {
+        const double x = rot.at<double>(0, 0) * p.x + rot.at<double>(0, 1) * p.y + rot.at<double>(0, 2) + glisse.x;
+        const double y = rot.at<double>(1, 0) * p.x + rot.at<double>(1, 1) * p.y + rot.at<double>(1, 2) + glisse.y;
+        p = {int(std::lround(x)), int(std::lround(y))};
+    }
+    return true;
 }
 
 // La mini-carte est affichée si la flèche rose du joueur est à sa place
@@ -151,7 +194,7 @@ inline Resultat consigne(const std::vector<cv::Point> &r, const cv::Mat &libre) 
     for (size_t i = 0; i + 1 < simple.size(); ++i) {
         const cv::Point d = simple[i + 1] - simple[i];
         const double angle = std::atan2(double(d.x), double(-d.y)) * 180.0 / CV_PI;
-        if (std::hypot(d.x, d.y) >= 22 && std::abs(angle) >= 50) {
+        if (std::hypot(d.x, d.y) >= 32 && std::abs(angle) >= 50) {
             coin = simple[i];
             res.cote = angle > 0 ? 1 : -1;
             break;
@@ -186,10 +229,12 @@ inline Resultat consigne(const std::vector<cv::Point> &r, const cv::Mat &libre) 
     return res;
 }
 
-// `bgr` : la mini-carte à la taille de travail
-inline Resultat analyser(const cv::Mat &bgr, std::vector<cv::Point> *trace = nullptr) {
-    if (!carteVisible(bgr)) return {};
-    const auto buts = ennemis(bgr);
+// Chemin et consigne vers les ennemis donnés (ceux qui sont devant)
+inline Resultat guider(const cv::Mat &bgr, const std::vector<cv::Point> &connus, std::vector<cv::Point> *trace = nullptr) {
+    std::vector<cv::Point> buts;
+    for (const auto &p : connus) {
+        if (devant(p)) buts.push_back(p);
+    }
     if (buts.empty()) return {};
     cv::Mat libre = rues(bgr);
     cv::circle(libre, {kCx, kCy}, 13, 255, -1);
@@ -198,6 +243,48 @@ inline Resultat analyser(const cv::Mat &bgr, std::vector<cv::Point> *trace = nul
     if (trace) *trace = r;
     return consigne(r, libre);
 }
+
+// `bgr` : la mini-carte à la taille de travail
+inline Resultat analyser(const cv::Mat &bgr, std::vector<cv::Point> *trace = nullptr) {
+    if (!carteVisible(bgr)) return {};
+    return guider(bgr, losanges(bgr), trace);
+}
+
+// Le losange s'efface dès que l'ennemi cesse de tirer : on garde sa position quelques secondes
+class Memoire {
+public:
+    static constexpr int kDureeMs = 5000;
+
+    Resultat analyser(const cv::Mat &bgr, std::chrono::steady_clock::time_point now,
+                      std::vector<cv::Point> *trace = nullptr) {
+        carte_ = carteVisible(bgr);
+        if (!carte_) {
+            connus_.clear();
+            return {};
+        }
+        const auto vus = losanges(bgr);
+        if (!vus.empty()) {
+            connus_ = vus;
+            vuLe_ = now;
+        } else if (!connus_.empty() && (now - vuLe_ > std::chrono::milliseconds(kDureeMs) || !suivre(avant_, bgr, connus_))) {
+            connus_.clear();
+        }
+        avant_ = bgr.clone();
+        Resultat res = guider(bgr, connus_, trace);
+        // Plein pendant une seconde, puis fondu
+        const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - vuLe_).count();
+        if (age > 1000) res.force = std::max(30, int(100 - (age - 1000) * 70 / (kDureeMs - 1000)));
+        return res;
+    }
+    bool carteVue() const { return carte_; }
+    bool ennemiConnu() const { return std::any_of(connus_.begin(), connus_.end(), devant); }
+
+private:
+    std::vector<cv::Point> connus_;
+    std::chrono::steady_clock::time_point vuLe_{};
+    cv::Mat avant_;
+    bool carte_ = false;
+};
 
 // Flèche inclinée vers l'avant, avec épaisseur ; les rues à ne pas prendre sont grisées en fondu
 inline QImage fleche(const Resultat &res, const QColor &vert = QColor(0, 255, 130),
@@ -273,6 +360,11 @@ inline QImage fleche(const Resultat &res, const QColor &vert = QColor(0, 255, 13
         p.drawImage(0, 0, d ? ombre : plat);
         p.restore();
     }
+    if (res.force < 100) { // ennemi mémorisé : la flèche s'estompe
+        p.resetTransform();
+        p.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+        p.fillRect(out.rect(), QColor(0, 0, 0, res.force * 255 / 100));
+    }
     p.end();
     return out.convertToFormat(QImage::Format_ARGB32); // le rendu D3D attend des couleurs non prémultipliées
 }
@@ -313,7 +405,7 @@ public:
     void offrir(const cv::Mat &image, int largeur, int hauteur, bool nv12) {
         if (!actif.load() || image.empty()) return;
         const auto now = std::chrono::steady_clock::now();
-        if (now - dernier_ < std::chrono::milliseconds(200)) return;
+        if (now - dernier_ < std::chrono::milliseconds(100)) return;
         dernier_ = now;
         const cv::Rect z = this->zone(largeur, hauteur);
         if (z.width < 40 || z.x + z.width > largeur || z.y + z.height > hauteur) return;
@@ -333,6 +425,10 @@ public:
         cv_.notify_one();
     }
 
+    // Ce que voit le GPS, pour l'afficher dans les réglages
+    enum Etat { Arret, PasDeCarte, PasDEnnemi, PasDeChemin, Guide };
+    std::atomic<int> etat{Arret};
+
     // Consigne à afficher ; non valide si rien de récent
     Resultat lire() {
         std::lock_guard<std::mutex> lk(mutex_);
@@ -343,6 +439,7 @@ public:
 private:
     void boucle() {
         Resultat precedent;
+        Memoire memoire;
         while (true) {
             cv::Mat carte;
             {
@@ -354,14 +451,15 @@ private:
             }
             cv::resize(carte, carte, {kN, kN}, 0, 0, cv::INTER_CUBIC);
             std::vector<cv::Point> trace;
-            const Resultat res = analyser(carte, &trace);
+            const Resultat res = memoire.analyser(carte, std::chrono::steady_clock::now(), &trace);
+            etat = res.valide ? Guide : !memoire.carteVue() ? PasDeCarte : !memoire.ennemiConnu() ? PasDEnnemi : PasDeChemin;
             std::lock_guard<std::mutex> lk(mutex_);
             if (res.valide) {
                 trace_ = std::move(trace);
                 traceVue_ = std::chrono::steady_clock::now();
             }
             // Une consigne doit être confirmée deux fois avant de remplacer l'affichage
-            if (res.valide && res == precedent) {
+            if (res.valide && precedent.valide && res.cote == precedent.cote) {
                 affiche_ = res;
                 vu_ = std::chrono::steady_clock::now();
             }
