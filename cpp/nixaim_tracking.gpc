@@ -15,6 +15,24 @@ fix32 avant = 0.0;       // etat de ma_gachette au tour precedent
 fix32 auto_tir = 0.0; // 1 = tir automatique en cours (L2 maintenu)
 fix32 recharger = 0.0;       // 1 = seuil munitions atteint, VectorAim demande un rechargement
 fix32 avant_recharger = 0.0; // etat precedent pour ne declencher qu'un seul appui court
+fix32 couteau = 0.0;         // 1 = spam couteau auto (toujours), 2 = uniquement si L2 maintenu
+fix32 demande_couteau = 0.0; // temoin actif tant que VectorAim demande le couteau (securise par CouteauActif)
+
+// Spam rapide R3 / RS (BUTTON_6) tant qu'un ennemi reste tres proche
+combo Couteau {
+    set_val(BUTTON_5, 0.0);
+    set_val(BUTTON_6, 100.0);
+    wait(70);
+    set_val(BUTTON_6, 0.0);
+    wait(90);
+}
+
+// Securite : coupe le spam couteau si aucun paquet VectorAim n'arrive pendant 220 ms
+combo CouteauActif {
+    demande_couteau = couteau;
+    wait(220);
+    demande_couteau = 0.0;
+}
 
 // Appui court sur Carre / X (BUTTON_17) pour recharger sans ramasser d'arme au sol
 combo Recharger {
@@ -64,6 +82,7 @@ main {
             gcv_read(20, &rapide);
             gcv_read(24, &tir);
             gcv_read(28, &recharger);
+            gcv_read(32, &couteau);
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
@@ -72,6 +91,7 @@ main {
             rapide = 0.0;
             tir = 0.0;
             recharger = 0.0;
+            couteau = 0.0;
         }
         // A chaque paquet recu : relance ou coupe la demande de tir et la securite visee
         if (aim_x != 0.0 || aim_y != 0.0) {
@@ -90,6 +110,14 @@ main {
             combo_restart(Recharger);
         }
         avant_recharger = recharger;
+        // Coup de couteau automatique (R3 / BUTTON_6) : actif en continu tant que l'ennemi reste a portee
+        if (couteau > 0.0) {
+            demande_couteau = couteau;
+            combo_restart(CouteauActif);
+        } else {
+            combo_stop(CouteauActif);
+            demande_couteau = 0.0;
+        }
     }
 
     // Ta gachette est prioritaire sur le tir automatique
@@ -117,6 +145,15 @@ main {
         if (auto_tir == 1.0) {
             set_val(BUTTON_5, 100.0);
         }
+    }
+
+    // Spam R3 PRIORITAIRE sur le tir (execute apres TirRapide / auto_tir pour ne jamais etre ecrase par R2)
+    if (demande_couteau == 1.0 || (demande_couteau == 2.0 && get_actual(BUTTON_8) > 0.0)) {
+        combo_stop(TirRapide);
+        set_val(BUTTON_5, 0.0);
+        combo_run(Couteau);
+    } else {
+        combo_stop(Couteau);
     }
 
     // Actif uniquement lorsque L2 / LT (BUTTON_8) est maintenu

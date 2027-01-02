@@ -1,4 +1,6 @@
 #include <QApplication>
+#include <QProcess>
+#include <QMessageBox>
 #include <QCheckBox>
 #include <QColorDialog>
 #include <QComboBox>
@@ -52,6 +54,7 @@
 
 #include "cod_test_image.hpp"
 #include "titan_hid.hpp"
+#include "favorites.hpp"
 #include "splash.hpp"
 #include "yolo.hpp"
 #ifdef _WIN32
@@ -1369,6 +1372,20 @@ public:
         statusRow->addWidget(capStatusLbl_);
         statusRow->addStretch(1);
         cfgRootLayout->addLayout(statusRow);
+        auto *favRow = new QHBoxLayout();
+        favRow->setSpacing(6);
+        saveFavBtn_ = new QPushButton("★ Sauver", configPanel_);
+        saveFavBtn_->setFocusPolicy(Qt::NoFocus);
+        saveFavBtn_->setCursor(Qt::PointingHandCursor);
+        saveFavBtn_->setToolTip("Les réglages sont super ? Gardez-les (Ctrl+S).");
+        QObject::connect(saveFavBtn_, &QPushButton::clicked, this, [this]() { saveFavorite(); });
+        favRow->addWidget(saveFavBtn_, 1);
+        loadFavBtn_ = new QPushButton("↺ Charger", configPanel_);
+        loadFavBtn_->setFocusPolicy(Qt::NoFocus);
+        loadFavBtn_->setCursor(Qt::PointingHandCursor);
+        QObject::connect(loadFavBtn_, &QPushButton::clicked, this, [this]() { loadFavorite(); });
+        favRow->addWidget(loadFavBtn_, 1);
+        cfgRootLayout->addLayout(favRow);
 
         // Réglages généraux, affichés dans l'onglet Système (ou sur la page du jeu sans onglets)
         auto *systemBox = new QWidget(configPanel_);
@@ -1454,7 +1471,7 @@ public:
 
         auto *keysLay = ui::card("Raccourcis clavier", systemLay);
         auto *keysLbl = new QLabel(
-            "1 à 4 : profils de vue\nF : plein écran\nH : afficher / masquer le HUD\nR : cadres de détection\n"
+            "Ctrl+S : sauver mes meilleurs réglages\n1 à 4 : profils de vue\nF : plein écran\nH : afficher / masquer le HUD\nR : cadres de détection\n"
             "G : aide à la visée\nV : VSync\nZ : zone 640 / image entière\nHaut / Bas (+ / -) : vitesse\n"
             "Gauche / Droite : point visé plus haut / plus bas\nB : détection des corps en parallèle\n"
             "T : test de rotation (2 s)\nQ ou Échap : quitter",
@@ -2223,6 +2240,97 @@ public:
         });
         anchorLay->addWidget(bodyFallbackCheck);
 
+        // Carte dédiée : Coup de couteau automatique (R3) quand un ennemi est très proche
+        auto *meleeCheck = new ToggleSwitch("", aimSec);
+        meleeCheck->setAccessibleName("Coup de couteau auto (R3)");
+        meleeCheck->setChecked(autoMeleeEnabled_.load());
+        meleeCheck->setFocusPolicy(Qt::NoFocus);
+        meleeCheck->setToolTip("Déclenche un appui court sur R3 (BUTTON_6 Titan Two) lorsqu'un ennemi confirmé est très proche devant le viseur.");
+        auto *meleeLay = ui::card("Coup de couteau auto (R3)", aimTab, meleeCheck);
+
+        auto *meleeDistHdr = new QHBoxLayout();
+        auto *meleeDistLbl = new QLabel("Proximité déclenchement (hauteur ennemi)", aimSec);
+        meleeDistLbl->setObjectName("muted");
+        auto *meleeDistValLbl = new QLabel(QString("%1 %").arg(autoMeleeHeightPct_.load()), aimSec);
+        meleeDistValLbl->setObjectName("value");
+        meleeDistHdr->addWidget(meleeDistLbl);
+        meleeDistHdr->addStretch(1);
+        meleeDistHdr->addWidget(meleeDistValLbl);
+        meleeLay->addLayout(meleeDistHdr);
+
+        auto *meleeDistSlider = new QSlider(Qt::Horizontal, aimSec);
+        meleeDistSlider->setRange(25, 75);
+        meleeDistSlider->setValue(autoMeleeHeightPct_.load());
+        meleeDistSlider->setFocusPolicy(Qt::NoFocus);
+        meleeDistSlider->setToolTip("Pourcentage minimal de la hauteur d'écran occupé par l'ennemi pour déclencher le coup de couteau (plus élevé = plus proche).");
+        meleeLay->addWidget(meleeDistSlider);
+
+        auto *meleePresetRow = new QHBoxLayout();
+        meleePresetRow->setSpacing(6);
+        const std::pair<QString, int> meleePresets[] = {
+            {"Large (32%)", 32},
+            {"Normal (42%)", 42},
+            {"Très proche (55%)", 55},
+        };
+        auto applyMeleePct = [this, meleeDistSlider, meleeDistValLbl](int pct, bool saveIt) {
+            const int v = std::clamp(pct, 25, 75);
+            autoMeleeHeightPct_.store(v);
+            meleeDistSlider->blockSignals(true);
+            meleeDistSlider->setValue(v);
+            meleeDistSlider->blockSignals(false);
+            meleeDistValLbl->setText(QString("%1 %").arg(v));
+            if (saveIt) {
+                saveSettings();
+                logMessage(QString("[Aim] Couteau auto (R3) : seuil proximite = %1% hauteur ecran").arg(v));
+            }
+        };
+        QList<QPushButton *> meleePresetBtns;
+        for (const auto &pr : meleePresets) {
+            auto *btn = new QPushButton(pr.first, aimSec);
+            btn->setObjectName("clearBtn");
+            btn->setFocusPolicy(Qt::NoFocus);
+            btn->setCursor(Qt::PointingHandCursor);
+            const int targetP = pr.second;
+            QObject::connect(btn, &QPushButton::clicked, this, [applyMeleePct, targetP]() {
+                applyMeleePct(targetP, true);
+            });
+            meleePresetRow->addWidget(btn);
+            meleePresetBtns.append(btn);
+        }
+        meleeLay->addLayout(meleePresetRow);
+
+        auto *meleeAdsCheck = new ToggleSwitch("Uniquement en visée (L2)", aimSec);
+        meleeAdsCheck->setChecked(autoMeleeRequireAds_.load());
+        meleeAdsCheck->setFocusPolicy(Qt::NoFocus);
+        meleeAdsCheck->setToolTip("Désactivé : fonctionne aussi au jugé (pratique au coin d'un mur). Activé : ne déclenche R3 que lorsque L2 est maintenu.");
+        meleeLay->addWidget(meleeAdsCheck);
+
+        auto syncMeleeUi = [meleeDistSlider, meleeAdsCheck, meleePresetBtns](bool on) {
+            meleeDistSlider->setEnabled(on);
+            meleeAdsCheck->setEnabled(on);
+            for (auto *b : meleePresetBtns) b->setEnabled(on);
+        };
+        syncMeleeUi(autoMeleeEnabled_.load());
+
+        QObject::connect(meleeCheck, &QCheckBox::toggled, this, [this, syncMeleeUi](bool checked) {
+            autoMeleeEnabled_.store(checked);
+            syncMeleeUi(checked);
+            saveSettings();
+            logMessage(QString("[Aim] Coup de couteau auto (R3) : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
+        });
+        QObject::connect(meleeDistSlider, &QSlider::valueChanged, this, [applyMeleePct](int val) {
+            applyMeleePct(val, false);
+        });
+        QObject::connect(meleeDistSlider, &QSlider::sliderReleased, this, [this]() {
+            saveSettings();
+            logMessage(QString("[Aim] Couteau auto (R3) : seuil proximite = %1%").arg(autoMeleeHeightPct_.load()));
+        });
+        QObject::connect(meleeAdsCheck, &QCheckBox::toggled, this, [this](bool checked) {
+            autoMeleeRequireAds_.store(checked);
+            saveSettings();
+            logMessage(QString("[Aim] Couteau auto (R3) uniquement en visee L2 : %1").arg(checked ? "OUI" : "NON"));
+        });
+
         // ─── Onglet Armes ───
         auto *weaponLay = ui::card("Arme en main", weaponTab);
         QWidget *weaponSec = weaponTab->parentWidget();
@@ -2808,6 +2916,8 @@ public:
         });
         hudTimer->start(100);
 
+        refreshFavorite();
+
         lecteur_ = std::thread([this] { workerLoop(); });
         weaponNameThread_ = std::thread([this] { weaponNameLoop(); });
     }
@@ -2852,6 +2962,11 @@ protected:
                 applyViewProfile(4);
                 return;
             }
+        }
+
+        if (e->key() == Qt::Key_S && (e->modifiers() & Qt::ControlModifier)) {
+            if (!e->isAutoRepeat()) saveFavorite();
+            return;
         }
 
         switch (e->key()) {
@@ -2951,6 +3066,37 @@ protected:
     }
 
 private:
+    static QString appDir() { return QString::fromStdString(getExecutableDir().u8string()); }
+
+    // « Charger » n'est actif qu'après une première sauvegarde ; sa bulle en donne la date
+    void refreshFavorite() {
+        const bool saved = favorites::exists(appDir());
+        loadFavBtn_->setEnabled(saved);
+        loadFavBtn_->setToolTip(saved ? "Revenir aux réglages du " + favorites::savedAt(appDir())
+                                      : QString("Rien de sauvé pour l'instant."));
+    }
+
+    void saveFavorite() {
+        saveSettings();
+        const bool ok = favorites::save(appDir());
+        refreshFavorite();
+        const QString message = ok ? "Meilleurs réglages sauvés" : "ERREUR : réglages non sauvés";
+        logMessage("[Favoris] " + message);
+        showNotice(message); // visible aussi sur la vidéo, en plein écran
+        saveFavBtn_->setText(ok ? "✓ Sauvé" : "Échec");
+        QTimer::singleShot(2000, this, [this]() { saveFavBtn_->setText("★ Sauver"); });
+    }
+
+    void loadFavorite() {
+        const auto answer = QMessageBox::question(
+            this, "Mes meilleurs réglages",
+            "Remplacer les réglages actuels par ceux du " + favorites::savedAt(appDir()) +
+                " ?\nL'application va redémarrer.");
+        if (answer != QMessageBox::Yes) return;
+        favorites::loadRequested() = true;
+        close();
+    }
+
     QString settingsFilePath() const {
         const auto p = getExecutableDir() / "VectorAim.ini";
         return QString::fromStdString(p.u8string());
@@ -3020,6 +3166,9 @@ private:
         trackingGain_.store(std::clamp(s.value("aim/gain", trackingGain_.load()).toDouble(), 0.25, 2.50));
         chaseBoostEnabled_.store(s.value("aim/chaseBoost", chaseBoostEnabled_.load()).toBool());
         bodyFallbackAim_.store(s.value("aim/bodyFallbackAim", bodyFallbackAim_.load()).toBool());
+        autoMeleeEnabled_.store(s.value("aim/autoMelee", autoMeleeEnabled_.load()).toBool());
+        autoMeleeHeightPct_.store(std::clamp(s.value("aim/autoMeleeHeightPct", autoMeleeHeightPct_.load()).toInt(), 25, 75));
+        autoMeleeRequireAds_.store(s.value("aim/autoMeleeRequireAds", autoMeleeRequireAds_.load()).toBool());
         proportionalAim_.store(s.value("aim/proportional", proportionalAim_.load()).toBool());
         proportionalBeforeRandom_ = s.value("aim/proportionalBeforeRandom", false).toBool();
         aimBodyPct_.store(std::clamp(s.value("aim/bodyPct", aimBodyPct_.load()).toInt(), 0, 100));
@@ -3084,6 +3233,9 @@ private:
         s.setValue("aim/gain", defaultAim_.gain);
         s.setValue("aim/chaseBoost", chaseBoostEnabled_.load());
         s.setValue("aim/bodyFallbackAim", bodyFallbackAim_.load());
+        s.setValue("aim/autoMelee", autoMeleeEnabled_.load());
+        s.setValue("aim/autoMeleeHeightPct", autoMeleeHeightPct_.load());
+        s.setValue("aim/autoMeleeRequireAds", autoMeleeRequireAds_.load());
         s.setValue("aim/proportional", proportionalAim_.load());
         s.setValue("aim/proportionalBeforeRandom", proportionalBeforeRandom_);
         s.setValue("aim/bodyPct", aimBodyPct_.load());
@@ -4318,6 +4470,9 @@ private:
         predictor.load(calibrationPath);
         bool wasCalibrating = false;
         std::chrono::steady_clock::time_point fireUntil{};
+        int meleeHits = 0;
+        std::chrono::steady_clock::time_point meleeHoldUntil{};
+        std::chrono::steady_clock::time_point lastMeleeLog{};
         struct HeldBody {
             cv::Rect rect;
             int hits = 1;
@@ -4549,9 +4704,9 @@ private:
                 needEnemies = aimOverlayCfg_.showEnemies;
                 needAllies  = aimOverlayCfg_.showAllies;
             }
-            const bool bodyNeedAlways = bodyFallbackOn && trackingActif_.load();
+            const bool bodyNeedAlways = (bodyFallbackOn || autoMeleeEnabled_.load()) && trackingActif_.load();
             const bool bodyNeedAux = needGeneric || needEnemies || needAllies ||
-                                     ((proportionalAim_.load() || randOn || autoFire_.load()) && trackingActif_.load());
+                                     ((proportionalAim_.load() || randOn || autoFire_.load() || autoMeleeEnabled_.load()) && trackingActif_.load());
             bool bodyDispatched = false;
 #ifdef HAVE_ONNXRUNTIME
             Yolo::prepareBlob(frameInfer, kModelSize, sharedBlobMat, scratchRedim, scratchCarre, echelle, padX, padY);
@@ -4782,6 +4937,7 @@ private:
 
             bool bestBodyComplete = false;
             bool bodyConsumedThisFrame = false;
+            bool bodyPostProcessed = false;
             std::vector<Objet> frameBodyObjs;
 
             auto collectBodyResults = [&]() {
@@ -4797,7 +4953,7 @@ private:
                 for (const auto &a : heldAllyTags) {
                     const double tCx = a.rect.x + a.rect.width * 0.5;
                     const double tY2 = a.rect.y + a.rect.height;
-                    if (p.y >= tY2 - 35.0 &&
+                    if (p.y >= tY2 - 90.0 &&
                         (p.y - tY2) <= std::max(140.0, p.height * 0.9) &&
                         std::abs(pCx - tCx) <= std::max(75.0, p.width * 1.1)) {
                         return true;
@@ -4807,9 +4963,9 @@ private:
             };
             auto isValidFallbackBody = [frameW, frameH](const cv::Rect &p) -> bool {
                 if (p.width < 16 || p.height < 36) return false;
-                if (p.height > int(frameH * 0.72) || p.width > int(frameW * 0.45)) return false;
+                if (p.height > int(frameH * 0.98) || p.width > int(frameW * 0.85)) return false;
                 const double ar = double(p.height) / double(p.width);
-                return ar >= 0.75 && ar <= 3.8;
+                return ar >= 0.55 && ar <= 3.8;
             };
 
             const double offsetXPx = tagOffsetXPx_.load();
@@ -4863,6 +5019,7 @@ private:
             // Seuil strict (0.62 acquisition / 0.50 maintien) pour bloquer les décors (feux tricolores, panneaux, caisses)
             if (!found && bodyFallbackOn && trackingActif_.load()) {
                 collectBodyResults();
+                bodyPostProcessed = true;
                 std::vector<cv::Rect> freshPersonnes;
                 freshPersonnes.reserve(frameBodyObjs.size());
                 for (const auto &o : frameBodyObjs) {
@@ -5221,13 +5378,72 @@ private:
                 }
                 // 8e valeur : auto-reload (1.0 quand les munitions passent sous le seuil configuré et option cochée)
                 const double recharger = (!recording && !calibrating && autoReloadSignal_.load()) ? 1.0 : 0.0;
+                // 9e valeur : spam coup de couteau auto R3 (1.0 = toujours, 2.0 = uniquement si L2 maintenu)
+                // Inspecte directement TOUS les corps détectés sur la frame (y compris si le tag est hors ROI ou caché par un autre ennemi)
+                const bool meleeAllowed = autoMeleeEnabled_.load() && trackingActif_.load() && !recording && !calibrating;
+                if (!meleeAllowed) {
+                    meleeHits = 0;
+                    meleeHoldUntil = std::chrono::steady_clock::time_point{};
+                } else {
+                    collectBodyResults();
+                    const double minH = frameH * (autoMeleeHeightPct_.load() / 100.0);
+                    bool closeEnemySeen = false;
+                    float bestCloseConf = 0.0f;
+                    double bestClosePct = 0.0;
+
+                    auto evalCloseRect = [&](const cv::Rect2d &rc, double estTall, float conf) {
+                        if (rc.width < frameW * 0.07 || rc.height < frameH * 0.18) return;
+                        // Si le bas de la boîte est coupé par l'arme ou le bas de l'écran, la largeur révèle la vraie proximité
+                        const bool cutLow = (rc.y + rc.height >= frameH * 0.62);
+                        double effH = std::max(rc.height, estTall);
+                        if (cutLow) {
+                            effH = std::max(effH, rc.width * 2.2);
+                        }
+                        if (effH < minH) return;
+                        const bool inFront = cx0 >= (rc.x - 110.0) &&
+                                             cx0 <= (rc.x + rc.width + 110.0) &&
+                                             cy0 >= (rc.y - 100.0) &&
+                                             cy0 <= (rc.y + rc.height + 130.0);
+                        if (!inFront) return;
+                        closeEnemySeen = true;
+                        bestCloseConf = std::max(bestCloseConf, conf);
+                        bestClosePct = std::max(bestClosePct, (effH / double(frameH)) * 100.0);
+                    };
+
+                    for (const auto &o : frameBodyObjs) {
+                        if (o.type != KindObjet::Personne || o.confiance < 0.45f) continue;
+                        if (isAllyByTag(o.rectangle)) continue;
+                        evalCloseRect(cv::Rect2d(o.rectangle.x, o.rectangle.y, o.rectangle.width, o.rectangle.height),
+                                      0.0, o.confiance);
+                    }
+                    if (!closeEnemySeen && trackFresh && bestHasBodyBox) {
+                        evalCloseRect(bestBodyRect, bodyTall, 0.70f);
+                    }
+
+                    if (closeEnemySeen) {
+                        meleeHits = std::min(10, meleeHits + ((bestCloseConf >= 0.55f) ? 2 : 1));
+                        if (meleeHits >= 2) {
+                            meleeHoldUntil = nowFire + std::chrono::milliseconds(250);
+                            if (nowFire - lastMeleeLog >= std::chrono::seconds(1)) {
+                                lastMeleeLog = nowFire;
+                                logMessage(QString("[Couteau] Ennemi tres proche (%1% ecran, conf=%2) -> spam R3")
+                                               .arg(int(std::round(bestClosePct)))
+                                               .arg(bestCloseConf, 0, 'f', 2));
+                            }
+                        }
+                    } else {
+                        meleeHits = 0;
+                    }
+                }
+                const bool meleeActive = meleeAllowed && nowFire < meleeHoldUntil;
+                const double couteau = meleeActive ? (autoMeleeRequireAds_.load() ? 2.0 : 1.0) : 0.0;
                 // La rafale se poursuit pendant sa durée minimale configurée pour cette arme (résiste au flash du canon)
-                const bool fire = allowed && nowFire < fireUntil;
+                const bool fire = allowed && !meleeActive && nowFire < fireUntil;
                 wasFiring = fire;
                 predictor.record(std::chrono::steady_clock::now(), sentRx, sentRy);
                 if (wasCalibrating && !calibrating) predictor.load(calibrationPath); // nouvelle calibration
                 wasCalibrating = calibrating;
-                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0, recharger});
+                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0, recharger, couteau});
             }
 
             // 4) APRÈS envoi Titan Two : récupère les corps déjà calculés en parallèle (zéro attente avant envoi T2 !)
@@ -5237,7 +5453,7 @@ private:
             std::vector<cv::Rect> corpsEnnemis;
             std::vector<cv::Rect> corpsAllies;
 
-            const bool aimNeedsBody = (proportionalAim_.load() || randOn || autoFire_.load()) && trackingActif_.load() && !heldEnemyTags.empty();
+            const bool aimNeedsBody = (proportionalAim_.load() || randOn || autoFire_.load() || autoMeleeEnabled_.load()) && trackingActif_.load() && !heldEnemyTags.empty();
             if (overlaysOn) {
                 if (needEnemies) {
                     displayEnemyTags.reserve(heldEnemyTags.size());
@@ -5255,7 +5471,7 @@ private:
 
             const bool needBodyModel = needGeneric || !displayEnemyTags.empty() || !displayAllyTags.empty() || aimNeedsBody;
             if (needBodyModel || bodyConsumedThisFrame) {
-                if (bodyDispatched && !bodyConsumedThisFrame) {
+                if (bodyDispatched && !bodyPostProcessed) {
                     collectBodyResults();
                     std::vector<cv::Rect> freshPersonnes;
                     std::vector<cv::Rect> allBodies; // y compris ceux dont le centre sort de la zone (ennemi proche)
@@ -5529,6 +5745,8 @@ private:
     bool proportionalBeforeRandom_ = false;    // mémorise proportionalAim_ avant activation du tir aléatoire
     std::atomic<int> aimBodyPct_{8};           // 0 = haut du corps, 100 = bas
     std::atomic<Demarrage> demarrage_{Demarrage::EnCours};
+    QPushButton *saveFavBtn_ = nullptr;
+    QPushButton *loadFavBtn_ = nullptr;
     std::thread weaponNameThread_;
     std::mutex weaponNameMutex_;
     QString weaponName_; // dernier nom lu à l'écran
@@ -5552,6 +5770,9 @@ private:
     std::atomic<int> autoFireBurstMs_{350};    // une fois lancé, le tir dure au moins ce temps
     std::atomic<bool> chaseBoostEnabled_{true}; // Boost de poursuite + plafond 100 % sur cibles proches rapides
     std::atomic<bool> bodyFallbackAim_{true};   // Accroche soldats confirmés (hors alliés) dans tout le ROI avant tag jaune
+    std::atomic<bool> autoMeleeEnabled_{false}; // Coup de couteau automatique (R3) sur ennemi très proche
+    std::atomic<int> autoMeleeHeightPct_{42};   // Hauteur mini de l'ennemi en % de l'écran (25..75%)
+    std::atomic<bool> autoMeleeRequireAds_{false}; // Si vrai, R3 uniquement lorsque L2 est maintenu
     std::atomic<double> recoilXPct_{0.0}; // compensation horizontale (- = gauche)
     std::atomic<bool> rapidFire_{false};  // tir rapide de l'arme active
     std::atomic<double> recoilPct_{0.0}; // % de stick envoyé au script Titan Two
@@ -5666,6 +5887,8 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    int rc = 0;
+    { // la fenêtre est détruite (et ses réglages enregistrés) à la fin de ce bloc
     SplashScreen splash;
     splash.show();
     app.processEvents();
@@ -5684,7 +5907,15 @@ int main(int argc, char *argv[]) {
         splash.close();
     });
     attente.start(100);
-    const int rc = app.exec();
+    rc = app.exec();
+    }
+    if (favorites::loadRequested()) {
+        const QString dir = QCoreApplication::applicationDirPath();
+        if (!favorites::apply(dir)) {
+            QMessageBox::warning(nullptr, "VectorAim", "Impossible de charger les meilleurs réglages.");
+        }
+        QProcess::startDetached(QCoreApplication::applicationFilePath(), app.arguments().mid(1));
+    }
 #ifdef _WIN32
     timeEndPeriod(1);
 #endif

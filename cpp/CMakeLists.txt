@@ -29,6 +29,7 @@ add_executable(VectorAim
     src/d3d11_renderer.hpp
     src/elgato_mf.hpp
     src/model_crypto.hpp
+    src/favorites.hpp
     src/splash.hpp
     src/titan_hid.hpp
     src/yolo.hpp
