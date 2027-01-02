@@ -31,6 +31,7 @@ add_executable(VectorAim
     src/model_crypto.hpp
     src/favorites.hpp
     src/splash.hpp
+    src/cursor_hide.hpp
     src/titan_hid.hpp
     src/yolo.hpp
 )

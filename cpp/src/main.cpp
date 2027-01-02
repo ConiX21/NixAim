@@ -55,6 +55,7 @@
 #include "cod_test_image.hpp"
 #include "titan_hid.hpp"
 #include "favorites.hpp"
+#include "cursor_hide.hpp"
 #include "splash.hpp"
 #include "yolo.hpp"
 #ifdef _WIN32
@@ -5871,6 +5872,7 @@ int main(int argc, char *argv[]) {
     }
 #endif
     QApplication app(argc, argv);
+    new CursorHider(&app);
     app.setApplicationName("VectorAim");
 
     int camIndex = 0;
