@@ -2832,6 +2832,35 @@ public:
         ui::card("Message d'arme", screenTab, noticePanel->messageSwitch())->addWidget(noticePanel->messageBox());
         ui::card("Alerte RELOAD", screenTab, noticePanel->reloadSwitch())->addWidget(noticePanel->reloadBox());
         ui::card("Rechargement", weaponTab)->addWidget(noticePanel->autoReloadBox());
+
+        // Switch d'arme en duel : presque à sec face à un ennemi, on passe à l'autre arme au lieu de recharger
+        auto *switchCheck = new ToggleSwitch("", weaponSec);
+        switchCheck->setAccessibleName("Changer d'arme en duel");
+        switchCheck->setChecked(autoSwitch_.load());
+        switchCheck->setFocusPolicy(Qt::NoFocus);
+        switchCheck->setToolTip("Ennemi vu, L2 ou R2 maintenu et chargeur presque vide : un appui sur Triangle / Y.\nLe rechargement automatique attend la fin du duel.");
+        auto *switchLay = ui::card("Changer d'arme en duel", weaponTab, switchCheck);
+        auto *switchLbl = new QLabel(QString("Balles restantes : %1 ou moins").arg(switchAmmo_.load()), weaponSec);
+        switchLbl->setObjectName("muted");
+        switchLay->addWidget(switchLbl);
+        auto *switchSlider = new QSlider(Qt::Horizontal, weaponSec);
+        switchSlider->setRange(0, 10);
+        switchSlider->setValue(switchAmmo_.load());
+        switchSlider->setFocusPolicy(Qt::NoFocus);
+        switchSlider->setEnabled(autoSwitch_.load());
+        switchLay->addWidget(switchSlider);
+        QObject::connect(switchSlider, &QSlider::valueChanged, this, [this, switchSlider, switchLbl](int v) {
+            switchAmmo_.store(v);
+            switchLbl->setText(QString("Balles restantes : %1 ou moins").arg(v));
+            if (!switchSlider->isSliderDown()) saveSettings();
+        });
+        QObject::connect(switchSlider, &QSlider::sliderReleased, this, [this]() { saveSettings(); });
+        QObject::connect(switchCheck, &QCheckBox::toggled, this, [this, switchSlider](bool checked) {
+            autoSwitch_.store(checked);
+            switchSlider->setEnabled(checked);
+            saveSettings();
+            logMessage(QString("[Arme] Changement d'arme en duel : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
+        });
         // Réglages faits une fois, repliés. La calibration du stick est globale, indépendante des armes.
         auto *hardwareLay = ui::fold("Réglage matériel", weaponTab);
         ui::card("Stick droit", hardwareLay)->addWidget(recoilPanel_->calibrationBox());
@@ -3220,6 +3249,8 @@ private:
         autoStrafe_.store(s.value("aim/autoStrafe", autoStrafe_.load()).toBool());
         strafeForce_.store(std::clamp(s.value("aim/strafeForce", strafeForce_.load()).toInt(), 30, 100));
         strafeMs_.store(std::clamp(s.value("aim/strafeMs", strafeMs_.load()).toInt(), 150, 800));
+        autoSwitch_.store(s.value("aim/autoSwitch", autoSwitch_.load()).toBool());
+        switchAmmo_.store(std::clamp(s.value("aim/switchAmmo", switchAmmo_.load()).toInt(), 0, 10));
         proportionalAim_.store(s.value("aim/proportional", proportionalAim_.load()).toBool());
         proportionalBeforeRandom_ = s.value("aim/proportionalBeforeRandom", false).toBool();
         aimBodyPct_.store(std::clamp(s.value("aim/bodyPct", aimBodyPct_.load()).toInt(), 0, 100));
@@ -3290,6 +3321,8 @@ private:
         s.setValue("aim/autoStrafe", autoStrafe_.load());
         s.setValue("aim/strafeForce", strafeForce_.load());
         s.setValue("aim/strafeMs", strafeMs_.load());
+        s.setValue("aim/autoSwitch", autoSwitch_.load());
+        s.setValue("aim/switchAmmo", switchAmmo_.load());
         s.setValue("aim/proportional", proportionalAim_.load());
         s.setValue("aim/proportionalBeforeRandom", proportionalBeforeRandom_);
         s.setValue("aim/bodyPct", aimBodyPct_.load());
@@ -3728,6 +3761,7 @@ private:
             reloadWeapon_ = name;
             weaponSince_ = now;
             ammoStable_ = ammoCandidate_ = -1;
+            ammoConfirmed_.store(-1);
         }
         if (ammo >= 0 && (ammo != ammoCandidate_ || reloadWeapon_ != ammoCandidateWeapon_)) {
             ammoCandidate_ = ammo;
@@ -3736,6 +3770,8 @@ private:
         }
         // Deux lectures espacées avant d'y croire ; une seconde avant d'en faire la taille du chargeur
         if (ammo >= 0 && now - ammoSince_ >= std::chrono::milliseconds(150)) ammoStable_ = ammo;
+        // Pour le changement d'arme : confirmation un peu plus longue, une fausse lecture ferait changer d'arme
+        if (ammo >= 0 && now - ammoSince_ >= std::chrono::milliseconds(250)) ammoConfirmed_.store(ammo);
         // Taille mémorisée d'une session à l'autre, pour les armes enregistrées uniquement
         auto it = magSize_.find(reloadWeapon_);
         if (it == magSize_.end()) {
@@ -4527,6 +4563,7 @@ private:
         int meleeHits = 0;
         std::chrono::steady_clock::time_point meleeHoldUntil{};
         std::chrono::steady_clock::time_point strafeUntil{};
+        std::chrono::steady_clock::time_point duelUntil{};
         std::chrono::steady_clock::time_point lastMeleeLog{};
         struct HeldBody {
             cv::Rect rect;
@@ -5432,7 +5469,16 @@ private:
                     }
                 }
                 // 8e valeur : auto-reload (1.0 quand les munitions passent sous le seuil configuré et option cochée)
-                const double recharger = (!recording && !calibrating && autoReloadSignal_.load()) ? 1.0 : 0.0;
+                // Duel : un ennemi vu dans les 300 dernières ms
+                if (!trackingActif_.load() || recording || calibrating) {
+                    duelUntil = std::chrono::steady_clock::time_point{};
+                } else if (trackFresh) {
+                    duelUntil = nowFire + std::chrono::milliseconds(300);
+                }
+                const bool duel = nowFire < duelUntil;
+                // En duel avec le changement d'arme actif, on ne recharge pas
+                const double recharger = (!recording && !calibrating && autoReloadSignal_.load() &&
+                                          !(autoSwitch_.load() && duel)) ? 1.0 : 0.0;
                 // 9e valeur : spam coup de couteau auto R3 (1.0 = toujours, 2.0 = uniquement si L2 maintenu)
                 // Inspecte directement TOUS les corps détectés sur la frame (y compris si le tag est hors ROI ou caché par un autre ennemi)
                 const bool meleeAllowed = autoMeleeEnabled_.load() && trackingActif_.load() && !recording && !calibrating;
@@ -5509,8 +5555,16 @@ private:
                 predictor.record(std::chrono::steady_clock::now(), sentRx, sentRy);
                 if (wasCalibrating && !calibrating) predictor.load(calibrationPath); // nouvelle calibration
                 wasCalibrating = calibrating;
+                // 12e valeur : changement d'arme. 0 = assez de balles (réarme le script), 1 = chargeur presque
+                // vide ou illisible, 2 = presque vide en plein duel (le script appuie une seule fois)
+                const int balles = ammoConfirmed_.load();
+                double changer = 0.0;
+                if (autoSwitch_.load()) {
+                    if (balles < 0) changer = 1.0;
+                    else if (balles <= switchAmmo_.load()) changer = (duel && !meleeActive) ? 2.0 : 1.0;
+                }
                 written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0, recharger, couteau,
-                                   strafe, strafePas});
+                                   strafe, strafePas, changer});
             }
 
             // 4) APRÈS envoi Titan Two : récupère les corps déjà calculés en parallèle (zéro attente avant envoi T2 !)
@@ -5839,6 +5893,9 @@ private:
     std::atomic<bool> bodyFallbackAim_{true};   // Accroche soldats confirmés (hors alliés) dans tout le ROI avant tag jaune
     std::atomic<bool> autoMeleeEnabled_{false}; // Coup de couteau automatique (R3) sur ennemi très proche
     std::atomic<int> autoMeleeHeightPct_{42};   // Hauteur mini de l'ennemi en % de l'écran (25..75%)
+    std::atomic<bool> autoSwitch_{false};       // Changement d'arme en duel quand le chargeur est presque vide
+    std::atomic<int> switchAmmo_{3};            // Balles restantes qui déclenchent le changement (0..10)
+    std::atomic<int> ammoConfirmed_{-1};        // Dernier compte de balles fiable, -1 si inconnu
     std::atomic<bool> autoStrafe_{false};       // Auto-strafe pendant le tir quand un ennemi est vu
     std::atomic<int> strafeForce_{70};          // Amplitude du stick gauche (30..100 %)
     std::atomic<int> strafeMs_{300};            // Durée de chaque côté (150..800 ms)

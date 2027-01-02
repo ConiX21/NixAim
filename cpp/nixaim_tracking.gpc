@@ -35,6 +35,16 @@ combo StrafeHorloge {
     wait(50);
     strafe_temps = strafe_temps + 1.0;
 }
+fix32 changer = 0.0;       // 12e valeur : 0 = assez de balles, 1 = presque vide, 2 = presque vide en duel
+fix32 deja_change = 0.0;   // un seul changement tant que le chargeur reste presque vide
+
+// Appui court sur Triangle / Y (BUTTON_14) pour passer a l'autre arme
+combo ChangerArme {
+    set_val(BUTTON_14, 100.0);
+    wait(80);
+    set_val(BUTTON_14, 0.0);
+    wait(40);
+}
 
 // Spam rapide R3 / RS (BUTTON_6) tant qu'un ennemi reste tres proche
 combo Couteau {
@@ -103,6 +113,7 @@ main {
             gcv_read(32, &couteau);
             gcv_read(36, &strafe_force);
             gcv_read(40, &strafe_pas);
+            gcv_read(44, &changer);
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
@@ -113,6 +124,7 @@ main {
             recharger = 0.0;
             couteau = 0.0;
             strafe_force = 0.0;
+            changer = 0.0;
         }
         if (strafe_force > 0.0) {
             combo_restart(StrafeActif);
@@ -181,6 +193,16 @@ main {
         combo_run(Couteau);
     } else {
         combo_stop(Couteau);
+    }
+
+    // Changement d'arme en duel : seulement si tu vises ou tires (L2, R2 ou tir auto)
+    if (changer == 0.0) {
+        deja_change = 0.0;
+    }
+    if (changer == 2.0 && deja_change == 0.0
+        && (get_actual(BUTTON_8) > 0.0 || ma_gachette == 1.0 || auto_tir == 1.0)) {
+        deja_change = 1.0;
+        combo_restart(ChangerArme);
     }
 
     // Auto-strafe : ennemi vu et tir en cours. Ton stick gauche pousse sur le cote reste prioritaire
