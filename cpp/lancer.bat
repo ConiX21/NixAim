@@ -12,7 +12,6 @@ if not exist "%~dp0build\VectorAim.exe" (
     popd
     exit /b 1
 )
-"%~dp0build\VectorAim.exe" %*
-set "RC=%ERRORLEVEL%"
+start "" "%~dp0build\VectorAim.exe" %*
 popd
-exit /b %RC%
+exit /b 0

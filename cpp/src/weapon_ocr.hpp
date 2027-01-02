@@ -34,6 +34,10 @@ private:
     cv::Mat crop_, ammo_;
     int x_ = 1620, y_ = 990, w_ = 162;
     std::chrono::steady_clock::time_point stamp_{};
+    // Dernière zone reconnue et son résultat : réutilisé tant que l'image n'a pas changé
+    cv::Mat seenName_, seenAmmo_;
+    std::string lastName_;
+    int lastAmmo_ = -1;
     bool ensureApi(const std::filesystem::path &tessdata);
     std::unique_ptr<tesseract::TessBaseAPI> api_;
 };

@@ -2,6 +2,8 @@
 // Armes enregistrées : recoil/armes.json  { "VEL_46": { "recul_y": 22.3, "px_s": 96, ... } }
 
 #include <QDate>
+#include <QDateTime>
+#include <QFileInfo>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -42,8 +44,9 @@ public:
         return {o.value("recul_y").toDouble(), o.value("px_s").toDouble(), o.value("chargeurs").toInt(),
                 o.value("date").toString(), o.value("recul_x").toDouble(), o.value("px_s_x").toDouble(),
                 o.value("tir_rapide").toBool(), o.value("type").toString(),
-                {o.value("vitesse").toDouble(), o.value("tir_auto").toBool(), o.value("marge_tir").toInt(25),
-                 o.value("rafale_ms").toInt(350)}};
+                {o.value("vitesse").toDouble(), o.value("tir_auto").toBool(false),
+                 std::clamp(o.value("marge_tir").toInt(25), 5, 80),
+                 std::clamp(o.value("rafale_ms").toInt(350), 0, 1500)}};
     }
 
     bool put(const QString &name, Weapon w) {
@@ -59,10 +62,10 @@ public:
         o.insert("date", QDate::currentDate().toString("yyyy-MM-dd"));
         if (w.aim.gain > 0.0) {
             o.insert("vitesse", std::round(w.aim.gain * 100.0) / 100.0);
-            o.insert("tir_auto", w.aim.autoFire);
-            o.insert("marge_tir", w.aim.radius);
-            o.insert("rafale_ms", w.aim.burst);
         }
+        o.insert("tir_auto", w.aim.autoFire);
+        o.insert("marge_tir", std::clamp(w.aim.radius, 5, 80));
+        o.insert("rafale_ms", std::clamp(w.aim.burst, 0, 1500));
         all.insert(name, o);
         return write(all);
     }
@@ -74,10 +77,19 @@ public:
     }
 
 private:
+    // Le fichier n'est relu que s'il a changé (date et taille) : les noms sont consultés en continu
     QJsonObject read() const {
-        QFile f(path_);
-        if (!f.open(QIODevice::ReadOnly)) return {};
-        return QJsonDocument::fromJson(f.readAll()).object();
+        const QFileInfo info(path_);
+        const QDateTime stamp = info.exists() ? info.lastModified() : QDateTime();
+        const qint64 size = info.exists() ? info.size() : -1;
+        if (size != cacheSize_ || stamp != cacheStamp_) {
+            QFile f(path_);
+            if (!f.open(QIODevice::ReadOnly)) return {};
+            cache_ = QJsonDocument::fromJson(f.readAll()).object();
+            cacheStamp_ = stamp;
+            cacheSize_ = size;
+        }
+        return cache_;
     }
 
     // Écriture atomique : le fichier n'est remplacé que s'il a été écrit en entier
@@ -85,8 +97,12 @@ private:
         QSaveFile f(path_);
         if (!f.open(QIODevice::WriteOnly)) return false;
         f.write(QJsonDocument(all).toJson());
+        cacheSize_ = -2; // relire après écriture
         return f.commit();
     }
 
     QString path_;
+    mutable QJsonObject cache_;
+    mutable QDateTime cacheStamp_;
+    mutable qint64 cacheSize_ = -2;
 };

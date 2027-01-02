@@ -288,11 +288,14 @@ public:
         }
     }
 
-    void uploadToastBgra(const uint8_t *bgraData, int width, int height, int stepBytes) {
-        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0) return;
-        if (toastW_ != width || toastH_ != height || !texToast_) {
-            if (srvToast_) { srvToast_->Release(); srvToast_ = nullptr; }
-            if (texToast_) { texToast_->Release(); texToast_ = nullptr; }
+    void uploadToastBgra(const uint8_t *bgraData, int width, int height, int stepBytes, int slot = 0) {
+        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0 || slot < 0 || slot > 1) return;
+        ID3D11Texture2D *&tex = texToast_[slot];
+        ID3D11ShaderResourceView *&srv = srvToast_[slot];
+        int &tw = toastW_[slot], &th = toastH_[slot];
+        if (tw != width || th != height || !tex) {
+            if (srv) { srv->Release(); srv = nullptr; }
+            if (tex) { tex->Release(); tex = nullptr; }
             D3D11_TEXTURE2D_DESC td{};
             td.Width = static_cast<UINT>(width);
             td.Height = static_cast<UINT>(height);
@@ -303,19 +306,19 @@ public:
             td.Usage = D3D11_USAGE_DYNAMIC;
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            if (FAILED(device_->CreateTexture2D(&td, nullptr, &texToast_))) return;
-            if (FAILED(device_->CreateShaderResourceView(texToast_, nullptr, &srvToast_))) return;
-            toastW_ = width;
-            toastH_ = height;
+            if (FAILED(device_->CreateTexture2D(&td, nullptr, &tex))) return;
+            if (FAILED(device_->CreateShaderResourceView(tex, nullptr, &srv))) return;
+            tw = width;
+            th = height;
         }
         D3D11_MAPPED_SUBRESOURCE map{};
-        if (SUCCEEDED(ctx_->Map(texToast_, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
+        if (SUCCEEDED(ctx_->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) {
             auto *dst = static_cast<uint8_t *>(map.pData);
             const size_t rowBytes = static_cast<size_t>(width) * 4;
             for (int y = 0; y < height; ++y) {
                 std::memcpy(dst + y * map.RowPitch, bgraData + static_cast<size_t>(y) * stepBytes, rowBytes);
             }
-            ctx_->Unmap(texToast_, 0);
+            ctx_->Unmap(tex, 0);
         }
     }
 
@@ -356,7 +359,9 @@ public:
                           int hudPosition,
                           bool vsync,
                           bool drawToast = false,
-                          int toastPosition = 1) {
+                          int toastPosition = 1,
+                          bool drawReload = false,
+                          int reloadPosition = 4) {
         if (!ctx_ || !rtv_ || !swapChain_) return;
 
         const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -533,10 +538,13 @@ public:
         };
         const bool hudShown = drawHud && srvHud_ && hudW_ > 0 && hudH_ > 0;
         if (hudShown) drawSprite(srvHud_, hudW_, hudH_, hudPosition, 0.0f);
-        if (drawToast && srvToast_ && toastW_ > 0 && toastH_ > 0) {
+        if (drawToast && srvToast_[0] && toastW_[0] > 0 && toastH_[0] > 0) {
             // Même emplacement que les FPS : le message se place à côté, sans les masquer
             const float shift = (hudShown && toastPosition == hudPosition) ? static_cast<float>(hudH_) + 8.0f : 0.0f;
-            drawSprite(srvToast_, toastW_, toastH_, toastPosition, shift);
+            drawSprite(srvToast_[0], toastW_[0], toastH_[0], toastPosition, shift);
+        }
+        if (drawReload && srvToast_[1] && toastW_[1] > 0 && toastH_[1] > 0) {
+            drawSprite(srvToast_[1], toastW_[1], toastH_[1], reloadPosition, 0.0f);
         }
 
         if (vsync) {
@@ -557,9 +565,11 @@ public:
         }
         safeRelease(srvHud_);
         safeRelease(texHud_);
-        safeRelease(srvToast_);
-        safeRelease(texToast_);
-        toastW_ = toastH_ = 0;
+        for (int i = 0; i < 2; ++i) {
+            safeRelease(srvToast_[i]);
+            safeRelease(texToast_[i]);
+            toastW_[i] = toastH_[i] = 0;
+        }
         safeRelease(srvBgra_);
         safeRelease(texBgra_);
         safeRelease(srvUV_);
@@ -814,10 +824,10 @@ private:
     int hudW_ = 0;
     int hudH_ = 0;
 
-    ID3D11Texture2D *texToast_ = nullptr;
-    ID3D11ShaderResourceView *srvToast_ = nullptr;
-    int toastW_ = 0;
-    int toastH_ = 0;
+    ID3D11Texture2D *texToast_[2] = {};
+    ID3D11ShaderResourceView *srvToast_[2] = {};
+    int toastW_[2] = {};
+    int toastH_[2] = {};
 };
 
 #endif // _WIN32

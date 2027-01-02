@@ -29,9 +29,12 @@ add_executable(VectorAim
     src/d3d11_renderer.hpp
     src/elgato_mf.hpp
     src/model_crypto.hpp
+    src/splash.hpp
     src/titan_hid.hpp
     src/yolo.hpp
 )
+
+qt_add_resources(VectorAim "splash" PREFIX "/" FILES splash.png)
 
 target_compile_definitions(VectorAim PRIVATE
     MODEL_BODY="${BODY_MODEL}"
@@ -48,6 +51,7 @@ target_link_libraries(VectorAim PRIVATE
 if(WIN32)
     enable_language(RC)
     target_sources(VectorAim PRIVATE VectorAim.rc) # icone de l application
+    set_target_properties(VectorAim PROPERTIES WIN32_EXECUTABLE TRUE) # pas de fenetre de console
     target_link_libraries(VectorAim PRIVATE mf mfplat mfreadwrite mfuuid ole32 d3d11 dxgi d3dcompiler winmm hid setupapi bcrypt dwmapi)
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_link_options(VectorAim PRIVATE $<$<CONFIG:Release>:-s>)

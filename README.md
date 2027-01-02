@@ -34,5 +34,28 @@ Depuis la racine du projet (`C:\projects\Robot IA Vision`) en PowerShell :
 .\venv312\Scripts\yolo.exe export model="C:\projects\Robot IA Vision\runs\detect\train-3\weights\best.pt" format=onnx imgsz=640 simplify=True dynamic=False opset=18
 ```
 
+## Formats de modèles (`.pt`, `.onnx`, `.engine`, `.vam`)
+
+C'est le même réseau entraîné, emballé de différentes façons.
+
+| Format | Ce que c'est | À quoi il sert | Fonctionne où |
+|---|---|---|---|
+| `.pt` | Modèle original PyTorch / Ultralytics | Entraîner, ré-entraîner, exporter vers les autres formats | Python avec PyTorch |
+| `.onnx` | Export dans un format standard | Lancer le modèle hors de Python (application C++) | CPU et GPU de différentes marques |
+| `.engine` | Version compilée par TensorRT | Vitesse maximale | GPU NVIDIA, en pratique la machine et la version de TensorRT qui l'ont créé |
+| `.vam` | `.onnx` chiffré (format maison « VectorAim Model », AES-256-GCM) | Empêcher de copier le modèle tel quel | VectorAim, qui le déchiffre en mémoire |
+
+```
+entraînement -> best.pt -> best.onnx -> tag.vam   (chiffré)
+                               └-----> .engine    (compilé pour le GPU)
+```
+
+- **Garder les `.pt`** : c'est la source, tout le reste se régénère à partir d'eux.
+- **`.vam`** : créés par `cpp/deploy.ps1` (lancé par `cpp/build.ps1`) dans `cpp/build/models/`, quand le `.onnx` source est plus récent :
+  - `body.vam` depuis `yolo26n.onnx`
+  - `tag.vam` depuis `runs/detect/train-3/weights/best.onnx`
+- **`.engine`** : ceux de `cpp/build/trt_cache/` sont un cache automatique. On peut les supprimer, ils seront recréés (premier lancement plus lent).
+- **Après un ré-entraînement** : exporter le `.onnx` (voir ci-dessus), puis relancer `cpp/build.ps1`. Si l'entraînement n'est pas dans `train-3`, adapter le chemin dans `cpp/deploy.ps1`.
+
 ## Fichiers exclus du dépôt
 Les vidéos brutes (`captures/videos/`, `*.mp4`), environnements virtuels (`venv312/`), artefacts de compilation (`cpp/build/`), SDK ONNX Runtime (`cpp/third_party/`) et poids IA (`*.pt`, `*.onnx`, `*.engine`) sont ignorés par `.gitignore`.

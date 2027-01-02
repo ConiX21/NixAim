@@ -52,6 +52,7 @@
 
 #include "cod_test_image.hpp"
 #include "titan_hid.hpp"
+#include "splash.hpp"
 #include "yolo.hpp"
 #ifdef _WIN32
 #include "d3d11_renderer.hpp"
@@ -106,6 +107,8 @@ struct AimOverlayConfig {
     bool showGenericBody = true; // Cadre gris générique des personnes
     int roiShape = 0;            // 0 = Carré, 1 = Rond (impacte aussi la détection/tracking)
     int roiRadiusPx = 320;       // Rayon du ROI en pixels (défaut = 320 px -> zone 640x640)
+    int roiCornerRadiusPx = 0;   // Arrondi des coins du ROI carré (0..120 px)
+    int boxRadiusPx = 0;         // Arrondi des coins des box de détection (0..30 px)
     QColor roiColor = QColor(0, 217, 72, 200);
 };
 
@@ -194,15 +197,15 @@ constexpr double kRatioViseeY     = 0.42;
 // Calcul stick C++ -> Titan Two (vectoriel polaire + PD asymétrique : freinage anti-cercles + boost poursuite proche)
 constexpr double kTrackRadiusPx     = 320.0; // Demi-largeur de la zone de tracking (carré 640x640)
 constexpr double kGainScalePx       = 175.0; // Distance en pixels pour pleine vitesse nominale
-constexpr double kStopDeadzonePx    = 4.0;   // Arrêt net dès qu'on est à <= 4 px du point visé
-constexpr double kStartDeadzonePx   = 6.5;   // Hystérésis : ne ré-engage qu'au-delà de 6.5 px (évite le pompage)
-constexpr double kSoftRampPx        = 12.0;  // Rampe douce près du centre (évite les dépassements en 40 ms)
+constexpr double kStopDeadzonePx    = 4.5;   // Arrêt net dès qu'on est à <= 4.5 px du point visé
+constexpr double kStartDeadzonePx   = 7.5;   // Hystérésis : ne ré-engage qu'au-delà de 7.5 px (évite le pompage)
+constexpr double kSoftRampPx        = 22.0;  // Rampe douce près du centre (évite les dépassements à fort gain)
 constexpr double kStickDeadzoneComp = 10.0;  // Seuil manette modéré (franchit sans provoquer d'orbite)
 constexpr double kNomMaxStick       = 70.0;  // Plafond nominal à gain = 1.0x
 constexpr double kHardMaxStick      = 100.0; // Plafond max débloqué jusqu'à 100 % sur cible proche rapide
-constexpr double kStickGamma        = 0.95;  // Courbe quasi-linéaire propre
+constexpr double kStickGamma        = 1.10;  // Décélération douce près du centre, pleine vitesse à distance
 constexpr double kSmoothStick       = 0.10;  // Lissage minimal (évite d'ajouter du retard de phase dans la boucle)
-constexpr double kBrakeSec          = 0.035; // Freinage dérivé PD au rapprochement (~35 ms)
+constexpr double kBrakeSec          = 0.055; // Freinage dérivé PD au rapprochement (~55 ms, calé sur la latence réelle)
 constexpr double kChaseLeadSec      = 0.030; // Boost de poursuite quand la cible fuit le viseur (strafe/glissade proche)
 constexpr double kChaseMaxLeadPx    = 45.0;  // Borne de sécurité sur l'avance de poursuite
 constexpr double kTagAimOffsetXPx   = 0.0;   // Décalage horizontal par rapport au centre exact du losange jaune
@@ -406,16 +409,61 @@ inline void addRectLines(std::vector<D3DLineVertex> &out,
                          float r,
                          float g,
                          float b,
-                         float a) {
+                         float a,
+                         double radiusPx = 0.0) {
     if (imgW <= 0 || imgH <= 0 || rc.width <= 0 || rc.height <= 0) return;
-    const float x1 = (2.0f * float(rc.x) / float(imgW)) - 1.0f;
-    const float x2 = (2.0f * float(rc.x + rc.width) / float(imgW)) - 1.0f;
-    const float y1 = 1.0f - (2.0f * float(rc.y) / float(imgH));
-    const float y2 = 1.0f - (2.0f * float(rc.y + rc.height) / float(imgH));
-    out.push_back({x1, y1, r, g, b, a}); out.push_back({x2, y1, r, g, b, a});
-    out.push_back({x2, y1, r, g, b, a}); out.push_back({x2, y2, r, g, b, a});
-    out.push_back({x2, y2, r, g, b, a}); out.push_back({x1, y2, r, g, b, a});
-    out.push_back({x1, y2, r, g, b, a}); out.push_back({x1, y1, r, g, b, a});
+    const double rad = std::clamp(radiusPx, 0.0, std::min(double(rc.width), double(rc.height)) * 0.5);
+    if (rad <= 0.5) {
+        const float x1 = (2.0f * float(rc.x) / float(imgW)) - 1.0f;
+        const float x2 = (2.0f * float(rc.x + rc.width) / float(imgW)) - 1.0f;
+        const float y1 = 1.0f - (2.0f * float(rc.y) / float(imgH));
+        const float y2 = 1.0f - (2.0f * float(rc.y + rc.height) / float(imgH));
+        out.push_back({x1, y1, r, g, b, a}); out.push_back({x2, y1, r, g, b, a});
+        out.push_back({x2, y1, r, g, b, a}); out.push_back({x2, y2, r, g, b, a});
+        out.push_back({x2, y2, r, g, b, a}); out.push_back({x1, y2, r, g, b, a});
+        out.push_back({x1, y2, r, g, b, a}); out.push_back({x1, y1, r, g, b, a});
+        return;
+    }
+
+    auto emitSeg = [&](double ax, double ay, double bx, double by) {
+        const float x0 = (2.0f * float(ax) / float(imgW)) - 1.0f;
+        const float y0 = 1.0f - (2.0f * float(ay) / float(imgH));
+        const float x1 = (2.0f * float(bx) / float(imgW)) - 1.0f;
+        const float y1 = 1.0f - (2.0f * float(by) / float(imgH));
+        out.push_back({x0, y0, r, g, b, a});
+        out.push_back({x1, y1, r, g, b, a});
+    };
+
+    const double xL = double(rc.x);
+    const double xR = double(rc.x + rc.width);
+    const double yT = double(rc.y);
+    const double yB = double(rc.y + rc.height);
+
+    // 4 côtés droits
+    if (xR - xL > 2.0 * rad + 0.1) {
+        emitSeg(xL + rad, yT, xR - rad, yT);
+        emitSeg(xR - rad, yB, xL + rad, yB);
+    }
+    if (yB - yT > 2.0 * rad + 0.1) {
+        emitSeg(xR, yT + rad, xR, yB - rad);
+        emitSeg(xL, yB - rad, xL, yT + rad);
+    }
+
+    // 4 quarts de cercle aux coins
+    constexpr double kHalfPi = 1.5707963267948966;
+    const int segs = std::clamp(int(rad / 4.0) + 4, 4, 12);
+    auto emitArc = [&](double cx, double cy, double aStart) {
+        for (int i = 0; i < segs; ++i) {
+            const double a0 = aStart + kHalfPi * i / segs;
+            const double a1 = aStart + kHalfPi * (i + 1) / segs;
+            emitSeg(cx + std::cos(a0) * rad, cy + std::sin(a0) * rad,
+                    cx + std::cos(a1) * rad, cy + std::sin(a1) * rad);
+        }
+    };
+    emitArc(xR - rad, yT + rad, -kHalfPi);      // Haut-droite
+    emitArc(xR - rad, yB - rad, 0.0);           // Bas-droite
+    emitArc(xL + rad, yB - rad, kHalfPi);       // Bas-gauche
+    emitArc(xL + rad, yT + rad, 2.0 * kHalfPi); // Haut-gauche
 }
 
 inline void addThickRectLines(std::vector<D3DLineVertex> &out,
@@ -425,10 +473,12 @@ inline void addThickRectLines(std::vector<D3DLineVertex> &out,
                               float r,
                               float g,
                               float b,
-                              float a) {
-    addRectLines(out, rc, imgW, imgH, r, g, b, a);
+                              float a,
+                              double radiusPx = 0.0) {
+    addRectLines(out, rc, imgW, imgH, r, g, b, a, radiusPx);
     if (rc.width > 4 && rc.height > 4) {
-        addRectLines(out, cv::Rect(rc.x - 1, rc.y - 1, rc.width + 2, rc.height + 2), imgW, imgH, r, g, b, a * 0.9f);
+        const double outerRad = (radiusPx > 0.5) ? (radiusPx + 1.0) : 0.0;
+        addRectLines(out, cv::Rect(rc.x - 1, rc.y - 1, rc.width + 2, rc.height + 2), imgW, imgH, r, g, b, a * 0.9f, outerRad);
     }
 }
 
@@ -1210,6 +1260,15 @@ static void applyDarkTitleBar(QWidget *window) {
 
 class Fenetre : public QWidget {
 public:
+    enum class Demarrage { EnCours, Pret, Echec };
+
+    // Suivi du chargement initial des modèles, lu par le splash screen
+    Demarrage demarrage() const { return demarrage_.load(); }
+    QString etatDemarrage() {
+        std::lock_guard<std::mutex> verrou(mutex_);
+        return statusRecu_;
+    }
+
     Fenetre(int camIndex, int titanIndex, int gpuIndex)
         : camIndex_(camIndex), titanIndex_(titanIndex), gpuIndex_(gpuIndex) {
         setWindowTitle("VectorAim");
@@ -1864,7 +1923,7 @@ public:
         gainHdr->addStretch(1);
         gainHdr->addWidget(gainValLbl_);
         assistLay->addLayout(gainHdr);
-        aimScopeLbl_ = new QLabel("Vitesse et tir automatique : réglages généraux", aimSec);
+        aimScopeLbl_ = new QLabel("Vitesse : réglages généraux", aimSec);
         aimScopeLbl_->setObjectName("muted");
         aimScopeLbl_->setWordWrap(true);
         assistLay->addWidget(aimScopeLbl_);
@@ -1926,76 +1985,10 @@ public:
             logMessage(QString("[Aim] Anticipation du retard : %1 ms").arg(latencyMs_.load()));
         });
 
-        auto *autoFireCheck = new ToggleSwitch("Tir automatique", aimSec);
-        autoFireCheck->setChecked(autoFire_.load());
-        autoFireCheck->setToolTip("L2 maintenu : tire tant que le viseur est sur le point visé, comme un appui sur R2.");
-        assistLay->addWidget(autoFireCheck);
-
-        auto *fireBox = new QWidget(aimSec);
-        auto *fireLay = new QVBoxLayout(fireBox);
-        fireLay->setContentsMargins(0, 0, 0, 0);
-        fireLay->setSpacing(6);
-        auto *fireRow = new QHBoxLayout();
-        auto *fireLbl = new QLabel("Marge de tir autour du point", fireBox);
-        fireLbl->setObjectName("muted");
-        auto *fireVal = new QLabel(QString("%1 px").arg(autoFireRadiusPx_.load()), fireBox);
-        fireVal->setObjectName("value");
-        fireRow->addWidget(fireLbl);
-        fireRow->addStretch(1);
-        fireRow->addWidget(fireVal);
-        fireLay->addLayout(fireRow);
-        auto *fireSlider = new QSlider(Qt::Horizontal, fireBox);
-        fireSlider->setRange(5, 80);
-        fireSlider->setValue(autoFireRadiusPx_.load());
-        fireSlider->setFocusPolicy(Qt::NoFocus);
-        fireLay->addWidget(fireSlider);
-        auto *burstRow = new QHBoxLayout();
-        auto *burstLbl = new QLabel("Durée minimale de la rafale", fireBox);
-        burstLbl->setObjectName("muted");
-        auto *burstVal = new QLabel(QString("%1 ms").arg(autoFireBurstMs_.load()), fireBox);
-        burstVal->setObjectName("value");
-        burstRow->addWidget(burstLbl);
-        burstRow->addStretch(1);
-        burstRow->addWidget(burstVal);
-        fireLay->addLayout(burstRow);
-        auto *burstSlider = new QSlider(Qt::Horizontal, fireBox);
-        burstSlider->setRange(0, 1500);
-        burstSlider->setSingleStep(50);
-        burstSlider->setValue(autoFireBurstMs_.load());
-        burstSlider->setFocusPolicy(Qt::NoFocus);
-        fireLay->addWidget(burstSlider);
-        QObject::connect(burstSlider, &QSlider::valueChanged, this, [this, burstVal](int v) {
-            autoFireBurstMs_.store(v);
-            burstVal->setText(QString("%1 ms").arg(v));
-        });
-        QObject::connect(burstSlider, &QSlider::sliderReleased, this, [this]() { aimEdited(); });
-        assistLay->addWidget(fireBox);
-        fireBox->setVisible(autoFire_.load());
-
-        QObject::connect(autoFireCheck, &QCheckBox::toggled, this, [this, fireBox](bool on) {
-            autoFire_.store(on);
-            fireBox->setVisible(on);
-            aimEdited();
-            logMessage(QString("[Aim] Tir automatique : %1").arg(on ? "ACTIVE" : "DESACTIVE"));
-        });
-        QObject::connect(fireSlider, &QSlider::valueChanged, this, [this, fireVal](int v) {
-            autoFireRadiusPx_.store(v);
-            fireVal->setText(QString("%1 px").arg(v));
-        });
-        QObject::connect(fireSlider, &QSlider::sliderReleased, this, [this]() { aimEdited(); });
-        showAim_ = [this, autoFireCheck, fireBox, fireSlider, fireVal, burstSlider, burstVal](const WeaponStore::Aim &a) {
-            const QSignalBlocker b1(autoFireCheck), b2(fireSlider), b3(burstSlider);
-            autoFireCheck->setChecked(a.autoFire);
-            autoFireCheck->update();
-            fireBox->setVisible(a.autoFire);
-            fireSlider->setValue(a.radius);
-            fireVal->setText(QString("%1 px").arg(a.radius));
-            burstSlider->setValue(a.burst);
-            burstVal->setText(QString("%1 ms").arg(a.burst));
-            autoFire_.store(a.autoFire);
-            autoFireRadiusPx_.store(a.radius);
-            autoFireBurstMs_.store(a.burst);
-        };
+        auto *autoFireHint = new QLabel("Tir automatique : réglable par arme dans l'onglet Armes.", aimSec);
+        autoFireHint->setObjectName("muted");
+        autoFireHint->setWordWrap(true);
+        assistLay->addWidget(autoFireHint);
 
 
         // Forme du ROI (Carré / Rond — impacte le rendu ET la détection/tracking)
@@ -2152,14 +2145,52 @@ public:
         }
         roiLay->addLayout(roiPresetRow);
 
+        // Arrondi des coins du ROI carré (0..120 px)
+        auto *roiCornerHdr = new QHBoxLayout();
+        auto *roiCornerLbl = new QLabel("Arrondi des coins", aimSec);
+        roiCornerLbl->setObjectName("muted");
+        auto *roiCornerValLbl = new QLabel(QString("%1 px").arg(aimOverlayCfg_.roiCornerRadiusPx), aimSec);
+        roiCornerValLbl->setObjectName("value");
+        roiCornerHdr->addWidget(roiCornerLbl);
+        roiCornerHdr->addStretch(1);
+        roiCornerHdr->addWidget(roiCornerValLbl);
+        roiLay->addLayout(roiCornerHdr);
+
+        auto *roiCornerSlider = new QSlider(Qt::Horizontal, aimSec);
+        roiCornerSlider->setRange(0, 120);
+        roiCornerSlider->setValue(aimOverlayCfg_.roiCornerRadiusPx);
+        roiCornerSlider->setFocusPolicy(Qt::NoFocus);
+        roiCornerSlider->setEnabled(aimOverlayCfg_.roiShape == 0);
+        roiLay->addWidget(roiCornerSlider);
+
+        QObject::connect(roiCornerSlider, &QSlider::valueChanged, this, [this, roiCornerValLbl](int val) {
+            const int r = std::clamp(val, 0, 120);
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.roiCornerRadiusPx = r;
+            }
+            roiCornerValLbl->setText(QString("%1 px").arg(r));
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+        });
+        QObject::connect(roiCornerSlider, &QSlider::sliderReleased, this, [this, roiCornerSlider]() {
+            saveSettings();
+            logMessage(QString("[Aim] Arrondi ROI : %1 px").arg(roiCornerSlider->value()));
+        });
+        QObject::connect(roiShapeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [roiCornerSlider](int idx) {
+            roiCornerSlider->setEnabled(idx == 0);
+        });
+
         // ─── Onglet Armes ───
         auto *weaponLay = ui::card("Arme en main", weaponTab);
         QWidget *weaponSec = weaponTab->parentWidget();
 
-        // Anti-recul par arme (interface dans recoil_panel.hpp)
-        recoilPanel_ = new RecoilPanel(recoilRecorder_, stickCalibrator_, recoilPct_, recoilXPct_, rapidFire_, getExecutableDir() / "recoil",
-                                          settingsFilePath(), [this](const QString &m) { logMessage(m); },
-                                          [this]() { return readWeaponName(); }, weaponSec);
+        // Anti-recul et tir automatique par arme (interface dans recoil_panel.hpp)
+        recoilPanel_ = new RecoilPanel(recoilRecorder_, stickCalibrator_, recoilPct_, recoilXPct_, rapidFire_,
+                                       autoFire_, autoFireRadiusPx_, autoFireBurstMs_,
+                                       getExecutableDir() / "recoil",
+                                       settingsFilePath(), [this](const QString &m) { logMessage(m); },
+                                       [this]() { return readWeaponName(); }, weaponSec);
         recoilPanel_->setNotify([this](const QString &name, bool applied) {
             showNotice(applied ? QString("La courbe de \"%1\" est appliquée").arg(name)
                                : QString("Aucune courbe pour \"%1\"").arg(name));
@@ -2168,12 +2199,11 @@ public:
         weaponLay->addWidget(recoilPanel_);
         recoilPanel_->setAimHandler(
             [this](const QString &name, const WeaponStore::Aim *aim) {
-                const WeaponStore::Aim a = aim ? *aim : defaultAim_;
-                setTrackingGain(a.gain, false);
-                if (showAim_) showAim_(a);
+                const double gain = (aim && aim->gain > 0.0) ? aim->gain : defaultAim_.gain;
+                setTrackingGain(gain, false);
                 if (aimScopeLbl_) {
-                    aimScopeLbl_->setText(name.isEmpty() ? QString("Vitesse et tir automatique : réglages généraux")
-                                                         : "Vitesse et tir automatique propres à : " + name);
+                    aimScopeLbl_->setText(name.isEmpty() ? QString("Vitesse : réglages généraux")
+                                                         : "Vitesse propre à : " + name);
                 }
             },
             [this]() { return liveAim(); });
@@ -2242,12 +2272,44 @@ public:
         });
         overlayLay->addWidget(genericBodyCheck);
 
+        // Arrondi des coins des box de détection (0..30 px)
+        auto *boxRadHdr = new QHBoxLayout();
+        auto *boxRadLbl = new QLabel("Arrondi des box", screenSec);
+        boxRadLbl->setObjectName("muted");
+        auto *boxRadValLbl = new QLabel(QString("%1 px").arg(aimOverlayCfg_.boxRadiusPx), screenSec);
+        boxRadValLbl->setObjectName("value");
+        boxRadHdr->addWidget(boxRadLbl);
+        boxRadHdr->addStretch(1);
+        boxRadHdr->addWidget(boxRadValLbl);
+        overlayLay->addLayout(boxRadHdr);
+
+        auto *boxRadSlider = new QSlider(Qt::Horizontal, screenSec);
+        boxRadSlider->setRange(0, 30);
+        boxRadSlider->setValue(aimOverlayCfg_.boxRadiusPx);
+        boxRadSlider->setFocusPolicy(Qt::NoFocus);
+        overlayLay->addWidget(boxRadSlider);
+
+        QObject::connect(boxRadSlider, &QSlider::valueChanged, this, [this, boxRadValLbl](int val) {
+            const int r = std::clamp(val, 0, 30);
+            {
+                std::lock_guard<std::mutex> lk(aimOverlayMutex_);
+                aimOverlayCfg_.boxRadiusPx = r;
+            }
+            boxRadValLbl->setText(QString("%1 px").arg(r));
+            overlayDirty_ = true;
+            dispCv_.notify_one();
+        });
+        QObject::connect(boxRadSlider, &QSlider::sliderReleased, this, [this, boxRadSlider]() {
+            saveSettings();
+            logMessage(QString("[Aim] Arrondi des box : %1 px").arg(boxRadSlider->value()));
+        });
+
         // ── Section 2 (CoD MW4) : CROSSHAIR CONFIGURATION ──
         auto *crossCheck = new ToggleSwitch("", screenSec);
         crossCheck->setAccessibleName("Activer le crosshair");
         crossCheck->setChecked(crosshairCfg_.enabled);
         crossCheck->setFocusPolicy(Qt::NoFocus);
-        auto *crossLay = ui::card("Crosshair", screenTab, crossCheck);
+        auto *crossLay = ui::card("Viseur", screenTab, crossCheck);
 
         // Style de crosshair
         auto *styleLbl = new QLabel("Style", screenSec);
@@ -2534,6 +2596,9 @@ public:
             overlayDirty_ = true;
             dispCv_.notify_one();
         });
+        reloadOffTimer_ = new QTimer(this);
+        reloadOffTimer_->setSingleShot(true);
+        QObject::connect(reloadOffTimer_, &QTimer::timeout, this, [this]() { hideReload(); });
         auto *reloadTimer = new QTimer(this);
         QObject::connect(reloadTimer, &QTimer::timeout, this, [this]() { updateReload(); });
         reloadTimer->start(50);
@@ -2550,6 +2615,11 @@ public:
                 zoneW_ = cfg.zoneW;
                 showZone_ = cfg.showZone;
                 if (!cfg.enabled) noticeVisible_ = false;
+                if (!cfg.reload) reloadVisible_ = false;
+                if (!cfg.reload || !cfg.autoReload) {
+                    autoReloadSignal_.store(false);
+                    autoReloadWasLow_ = false;
+                }
                 noticePosition_ = cfg.position;
                 weaponOcr_.setZone(cfg.zoneX, cfg.zoneY, cfg.zoneW);
                 recoilRecorder_.setNameZone(cfg.zoneX, cfg.zoneY);
@@ -2558,9 +2628,13 @@ public:
                 if (reloadMoved) showReload(1500);
             },
             [this]() { showNotice("La courbe de \"TEST\" est appliquée"); },
-            [this]() { return readWeaponName(); }, screenSec);
-        ui::card("Message au changement d'arme", screenTab)->addWidget(noticePanel);
-        ui::card("Lecture du nom", weaponTab)->addWidget(noticePanel->zoneBox());
+            [this]() { return readWeaponName(); }, [this]() { return ammoSeen_.load(); },
+            [this]() { forgetMagSizes(); }, screenSec);
+        ui::card("Style des messages", screenTab)->addWidget(noticePanel);
+        ui::card("Message d'arme", screenTab, noticePanel->messageSwitch())->addWidget(noticePanel->messageBox());
+        ui::card("RELOAD", screenTab, noticePanel->reloadSwitch())->addWidget(noticePanel->reloadBox());
+        ui::card("Lecture à l'écran", weaponTab)->addWidget(noticePanel->zoneBox());
+        noticePanel->refreshVisibility();
         screenTab->addStretch(1);
         weaponTab->addStretch(1);
 
@@ -2886,8 +2960,10 @@ private:
         aimOverlayCfg_.showEnemies     = s.value("aim/showEnemies", aimOverlayCfg_.showEnemies).toBool();
         aimOverlayCfg_.showAllies      = s.value("aim/showAllies", aimOverlayCfg_.showAllies).toBool();
         aimOverlayCfg_.showGenericBody = s.value("aim/showGenericBody", aimOverlayCfg_.showGenericBody).toBool();
-        aimOverlayCfg_.roiShape        = std::clamp(s.value("aim/roiShape", aimOverlayCfg_.roiShape).toInt(), 0, 1);
-        aimOverlayCfg_.roiRadiusPx     = std::clamp(s.value("aim/roiRadiusPx", aimOverlayCfg_.roiRadiusPx).toInt(), 80, 500);
+        aimOverlayCfg_.roiShape          = std::clamp(s.value("aim/roiShape", aimOverlayCfg_.roiShape).toInt(), 0, 1);
+        aimOverlayCfg_.roiRadiusPx       = std::clamp(s.value("aim/roiRadiusPx", aimOverlayCfg_.roiRadiusPx).toInt(), 80, 500);
+        aimOverlayCfg_.roiCornerRadiusPx = std::clamp(s.value("aim/roiCornerRadiusPx", aimOverlayCfg_.roiCornerRadiusPx).toInt(), 0, 120);
+        aimOverlayCfg_.boxRadiusPx       = std::clamp(s.value("aim/boxRadiusPx", aimOverlayCfg_.boxRadiusPx).toInt(), 0, 30);
         roiShapeAtomic_.store(aimOverlayCfg_.roiShape);
         roiRadiusAtomic_.store(aimOverlayCfg_.roiRadiusPx);
         {
@@ -2899,10 +2975,7 @@ private:
         proportionalAim_.store(s.value("aim/proportional", proportionalAim_.load()).toBool());
         proportionalBeforeRandom_ = s.value("aim/proportionalBeforeRandom", false).toBool();
         aimBodyPct_.store(std::clamp(s.value("aim/bodyPct", aimBodyPct_.load()).toInt(), 0, 100));
-        autoFire_.store(s.value("aim/autoFire", autoFire_.load()).toBool());
         latencyMs_.store(std::clamp(s.value("aim/latencyMs", latencyMs_.load()).toInt(), 0, 150));
-        autoFireBurstMs_.store(std::clamp(s.value("aim/autoFireBurstMs", autoFireBurstMs_.load()).toInt(), 0, 1500));
-        autoFireRadiusPx_.store(std::clamp(s.value("aim/autoFireRadiusPx", autoFireRadiusPx_.load()).toInt(), 5, 80));
         tagOffsetXPx_.store(std::clamp(s.value("aim/offsetXPx", tagOffsetXPx_.load()).toDouble(), -100.0, 100.0));
         tagOffsetYPx_.store(std::clamp(s.value("aim/offsetYPx", tagOffsetYPx_.load()).toDouble(), -50.0, 150.0));
         randomAimEnabled_.store(s.value("aim/randomEnabled", randomAimEnabled_.load()).toBool());
@@ -2954,6 +3027,8 @@ private:
             s.setValue("aim/showGenericBody", aimOverlayCfg_.showGenericBody);
             s.setValue("aim/roiShape", aimOverlayCfg_.roiShape);
             s.setValue("aim/roiRadiusPx", aimOverlayCfg_.roiRadiusPx);
+            s.setValue("aim/roiCornerRadiusPx", aimOverlayCfg_.roiCornerRadiusPx);
+            s.setValue("aim/boxRadiusPx", aimOverlayCfg_.boxRadiusPx);
             s.setValue("aim/roiColor", aimOverlayCfg_.roiColor.name());
         }
         s.setValue("aim/enabled", trackingActif_.load());
@@ -2963,10 +3038,7 @@ private:
         s.setValue("aim/proportional", proportionalAim_.load());
         s.setValue("aim/proportionalBeforeRandom", proportionalBeforeRandom_);
         s.setValue("aim/bodyPct", aimBodyPct_.load());
-        s.setValue("aim/autoFire", defaultAim_.autoFire);
         s.setValue("aim/latencyMs", latencyMs_.load());
-        s.setValue("aim/autoFireBurstMs", defaultAim_.burst);
-        s.setValue("aim/autoFireRadiusPx", defaultAim_.radius);
         s.setValue("aim/offsetXPx", tagOffsetXPx_.load());
         s.setValue("aim/offsetYPx", tagOffsetYPx_.load());
         s.setValue("aim/randomEnabled", randomAimEnabled_.load());
@@ -3396,8 +3468,12 @@ private:
     void updateReload() {
         const int ammo = ammoSeen_.load();
         const QString name = readWeaponName();
-        if (!name.isEmpty()) reloadWeapon_ = name;
         const auto now = std::chrono::steady_clock::now();
+        if (!name.isEmpty() && name != reloadWeapon_) { // nouvelle arme : l'ancien compte ne vaut plus
+            reloadWeapon_ = name;
+            weaponSince_ = now;
+            ammoStable_ = ammoCandidate_ = -1;
+        }
         if (ammo >= 0 && (ammo != ammoCandidate_ || reloadWeapon_ != ammoCandidateWeapon_)) {
             ammoCandidate_ = ammo;
             ammoCandidateWeapon_ = reloadWeapon_;
@@ -3405,13 +3481,36 @@ private:
         }
         // Deux lectures espacées avant d'y croire ; une seconde avant d'en faire la taille du chargeur
         if (ammo >= 0 && now - ammoSince_ >= std::chrono::milliseconds(150)) ammoStable_ = ammo;
-        int &capacity = magSize_[reloadWeapon_];
-        if (ammo >= 0 && now - ammoSince_ >= std::chrono::seconds(1)) capacity = std::max(capacity, ammo);
+        // Taille mémorisée d'une session à l'autre, pour les armes enregistrées uniquement
+        auto it = magSize_.find(reloadWeapon_);
+        if (it == magSize_.end()) {
+            const int saved = reloadWeapon_.isEmpty()
+                                  ? 0
+                                  : QSettings(settingsFilePath(), QSettings::IniFormat).value("chargeurs/" + reloadWeapon_).toInt();
+            it = magSize_.emplace(reloadWeapon_, saved).first;
+        }
+        int &capacity = it->second;
+        // Taille apprise seulement si le nom est lisible et l'arme établie : sinon les balles d'une autre arme
+        // pourraient lui être attribuées
+        if (!name.isEmpty() && now - weaponSince_ >= std::chrono::milliseconds(1500) && ammo > capacity &&
+            now - ammoSince_ >= std::chrono::seconds(1)) {
+            capacity = ammo;
+            if (magStore_.contains(reloadWeapon_)) {
+                QSettings(settingsFilePath(), QSettings::IniFormat).setValue("chargeurs/" + reloadWeapon_, capacity);
+            }
+        }
 
-        const bool low = noticeCfg_.reload && !recoilRecorder_.active() && capacity > 0 && ammoStable_ >= 0 &&
-                         ammoStable_ * 100 <= capacity * noticeCfg_.reloadPct;
+        const bool below = noticeCfg_.reload && !recoilRecorder_.active() && capacity > 0 && ammoStable_ >= 0 &&
+                           ammoStable_ * 100 <= capacity * noticeCfg_.reloadPct;
+        // Sous le seuil pendant 0,3 s avant d'y croire : écarte une lecture fausse d'un instant
+        if (!below) belowSince_ = {};
+        else if (belowSince_ == std::chrono::steady_clock::time_point{}) belowSince_ = now;
+        const bool low = below && now - belowSince_ >= std::chrono::milliseconds(300);
         if (!low) reloadLowSince_ = {};
-        else if (reloadLowSince_ == std::chrono::steady_clock::time_point{}) reloadLowSince_ = now;
+        else if (reloadLowSince_ == std::chrono::steady_clock::time_point{}) {
+            reloadLowSince_ = now; // seuil tout juste atteint : un seul signal
+            if (noticeCfg_.reloadSound) sound::play(noticeCfg_.soundKind, noticeCfg_.soundVolume);
+        }
 
         bool show = false;
         if (low) {
@@ -3420,20 +3519,50 @@ private:
                    (!noticeCfg_.reloadBlink || (elapsed / noticeCfg_.reloadBlinkMs) % 2 == 0);
         }
         if (show) {
-            if (noticeVisible_ && reloadShowing_) noticeTimer_->start(500);
-            else if (!noticeVisible_) showReload(500); // ne recouvre pas un autre message
-        } else if (reloadShowing_ && noticeVisible_ && (low || reloadActive_)) { // phase éteinte ou fin
-            noticeTimer_->stop();
-            noticeVisible_ = false;
-            overlayDirty_ = true;
-            dispCv_.notify_one();
+            if (reloadVisible_) reloadOffTimer_->start(500);
+            else showReload(500);
+        } else if (reloadVisible_ && (low || reloadActive_)) { // phase éteinte ou fin ; un aperçu reste affiché
+            hideReload();
         }
         reloadActive_ = low;
+
+        // Auto-reload vers le GPC : actif uniquement si coché, compteur lisible et seuil atteint
+        const bool autoRel = low && noticeCfg_.autoReload && ammo >= 0 && !stickCalibrator_.active();
+        autoReloadSignal_.store(autoRel);
+        if (autoRel && !autoReloadWasLow_) {
+            logMessage(QString("[Reload] Seuil atteint (%1/%2) -> auto-reload envoye au GPC")
+                           .arg(ammoStable_)
+                           .arg(capacity));
+        }
+        autoReloadWasLow_ = autoRel;
+    }
+
+    // Le RELOAD a son propre emplacement : il s'affiche en même temps que les autres messages
+    void forgetMagSizes() {
+        magSize_.clear();
+        QSettings(settingsFilePath(), QSettings::IniFormat).remove("chargeurs");
+        logMessage("[Affichage] Tailles de chargeur oubliées");
     }
 
     void showReload(int ms) {
-        showMessage("RELOAD", 1000 + noticeCfg_.reloadY, noticeCfg_.reloadSize, noticeCfg_.opacity, ms);
-        reloadShowing_ = true;
+        QImage img = messageImage("RELOAD", noticeCfg_.reloadSize, noticeCfg_.opacity);
+        {
+            std::lock_guard<std::mutex> lk(hudMutex_);
+            reloadImg_ = std::move(img);
+        }
+        reloadPosition_ = 1000 + noticeCfg_.reloadY;
+        reloadDirty_ = true;
+        reloadVisible_ = true;
+        reloadOffTimer_->start(ms);
+        overlayDirty_ = true;
+        dispCv_.notify_one();
+    }
+
+    void hideReload() {
+        reloadOffTimer_->stop();
+        reloadVisible_ = false;
+        overlayDirty_ = true;
+        dispCv_.notify_one();
     }
 
     // Message au changement d'arme, selon les réglages d'affichage (thread UI)
@@ -3453,8 +3582,7 @@ private:
         }
     }
 
-    void showMessage(const QString &text, int position, int fontPx, int opacity, int ms) {
-        reloadShowing_ = false;
+    QImage messageImage(const QString &text, int fontPx, int opacity) const {
         QFont font(noticeCfg_.font);
         font.setPixelSize(fontPx);
         font.setBold(true);
@@ -3475,6 +3603,11 @@ private:
         p.setPen(noticeCfg_.color);
         p.drawText(img.rect(), Qt::AlignCenter, text);
         p.end();
+        return img;
+    }
+
+    void showMessage(const QString &text, int position, int fontPx, int opacity, int ms) {
+        QImage img = messageImage(text, fontPx, opacity);
 
         {
             std::lock_guard<std::mutex> lk(hudMutex_);
@@ -3600,6 +3733,18 @@ private:
                 }
             }
 
+            if (reloadDirty_.exchange(false)) {
+                QImage reload;
+                {
+                    std::lock_guard<std::mutex> lk(hudMutex_);
+                    reload = reloadImg_;
+                }
+                if (!reload.isNull()) {
+                    renderer.uploadToastBgra(reload.constBits(), reload.width(), reload.height(),
+                                             static_cast<int>(reload.bytesPerLine()), 1);
+                    needRedraw = true;
+                }
+            }
             if (noticeDirty_.exchange(false)) {
                 QImage notice;
                 {
@@ -3635,6 +3780,9 @@ private:
                 const float rb = aimCfg.roiColor.blueF();
                 const float ra = 0.85f;
 
+                const double boxRad = static_cast<double>(aimCfg.boxRadiusPx);
+                const double roiRadCorner = static_cast<double>(aimCfg.roiCornerRadiusPx);
+
                 std::lock_guard<std::mutex> verrou(mutex_);
                 if (roiRectRecu_.width > 0 && roiRectRecu_.height > 0) {
                     if (aimCfg.roiShape == 1) {
@@ -3643,29 +3791,29 @@ private:
                         const double rad = std::min(roiRectRecu_.width, roiRectRecu_.height) * 0.5;
                         addCircleLines(lineVerts, rcx, rcy, rad, vidW, vidH, rr, rg, rb, ra, 64);
                     } else {
-                        addRectLines(lineVerts, roiRectRecu_, vidW, vidH, rr, rg, rb, ra);
+                        addRectLines(lineVerts, roiRectRecu_, vidW, vidH, rr, rg, rb, ra, roiRadCorner);
                     }
                 }
                 if (aimCfg.showGenericBody) {
                     for (const auto &r : personnesRecues_) {
-                        addRectLines(lineVerts, r, vidW, vidH, 0.45f, 0.45f, 0.45f, 0.75f);
+                        addRectLines(lineVerts, r, vidW, vidH, 0.45f, 0.45f, 0.45f, 0.75f, boxRad);
                     }
                 }
                 if (aimCfg.showAllies) {
                     for (const auto &b : corpsAlliesRecus_) {
-                        addThickRectLines(lineVerts, b, vidW, vidH, 0.0f, 0.75f, 1.0f, 0.95f);
+                        addThickRectLines(lineVerts, b, vidW, vidH, 0.0f, 0.75f, 1.0f, 0.95f, boxRad);
                     }
                     for (const auto &a : tagsAlliesRecus_) {
-                        addThickRectLines(lineVerts, a, vidW, vidH, 0.0f, 0.75f, 1.0f, 1.0f);
+                        addThickRectLines(lineVerts, a, vidW, vidH, 0.0f, 0.75f, 1.0f, 1.0f, boxRad);
                         overlayLabels.push_back({static_cast<float>(a.x), static_cast<float>(a.y), 0});
                     }
                 }
                 if (aimCfg.showEnemies) {
                     for (const auto &b : corpsEnnemisRecus_) {
-                        addThickRectLines(lineVerts, b, vidW, vidH, 1.0f, 0.15f, 0.15f, 0.95f);
+                        addThickRectLines(lineVerts, b, vidW, vidH, 1.0f, 0.15f, 0.15f, 0.95f, boxRad);
                     }
                     for (const auto &t : tagsRecus_) {
-                        addThickRectLines(lineVerts, t, vidW, vidH, 1.0f, 0.12f, 0.12f, 1.0f);
+                        addThickRectLines(lineVerts, t, vidW, vidH, 1.0f, 0.12f, 0.12f, 1.0f, boxRad);
                         overlayLabels.push_back({static_cast<float>(t.x), static_cast<float>(t.y), 1});
                     }
                     for (const auto &c : ciblesRecues_) {
@@ -3724,7 +3872,8 @@ private:
             }
 
             const auto r0 = std::chrono::steady_clock::now();
-            renderer.renderAndPresent(lineVerts, overlayLabels, hudVisibleAtomic_.load(), hudPositionAtomic_.load(), vsync_.load(), noticeVisible_.load(), noticePosition_.load());
+            renderer.renderAndPresent(lineVerts, overlayLabels, hudVisibleAtomic_.load(), hudPositionAtomic_.load(), vsync_.load(), noticeVisible_.load(), noticePosition_.load(),
+                                     reloadVisible_.load(), reloadPosition_.load());
             const auto r1 = std::chrono::steady_clock::now();
             lastRenderMs = std::chrono::duration<double, std::milli>(r1 - r0).count();
 
@@ -3926,12 +4075,14 @@ private:
                     activeProfile.tagRel.c_str(),
                     MODEL_TAG);
 
+                if (demarrage_ == Demarrage::EnCours) annonce("Chargement du modèle de reconnaissance 1...");
                 auto newBody = std::make_unique<Yolo>(bodyModelPath, kModelSize);
                 newBody->seuil = activeProfile.confBody;
                 newBody->classePersonne = 0;
                 newBody->classeTagAllie = -1;
                 newBody->classeTagEnnemi = -1;
 
+                if (demarrage_ == Demarrage::EnCours) annonce("Chargement du modèle de reconnaissance 2...");
                 auto newTag = std::make_unique<Yolo>(tagModelPath, kModelSize);
                 // Seuil bas côté NMS, filtrage par hystérésis (kConfNametag / kConfTagMaintain) côté tracking
                 newTag->seuil = std::min(activeProfile.confTag, kConfTagMaintain);
@@ -3955,8 +4106,25 @@ private:
         };
 
         if (!loadGameModels(activeGameIdx_.load(), false)) {
+            demarrage_ = Demarrage::Echec;
             return;
         }
+
+        // Inférence à blanc : compile le moteur GPU maintenant plutôt qu'à la première image du jeu
+        try {
+            const cv::Mat imageVide = cv::Mat::zeros(kModelSize, kModelSize, CV_8UC3);
+            if (yoloBody) {
+                annonce("Préparation du modèle de reconnaissance 1...");
+                yoloBody->detecte(imageVide);
+            }
+            if (yoloTag) {
+                annonce("Préparation du modèle de reconnaissance 2...");
+                yoloTag->detecte(imageVide);
+            }
+        } catch (const std::exception &e) {
+            logMessage(QString("[IA] Preparation GPU impossible : %1").arg(e.what()));
+        }
+        demarrage_ = Demarrage::Pret;
 
         titan::TitanTwoHid t2(titanIndex_);
         t2ConnectedAtomic_.store(t2.isOpen());
@@ -3967,7 +4135,6 @@ private:
 
         annonce("Ouverture Elgato 1080p120 (Media Foundation)...");
         captureThread_ = std::thread([this] { captureLoop(); });
-        bool firstInfer = true;
 
         std::mutex bodyMtx;
         std::condition_variable bodyCv;
@@ -4050,9 +4217,13 @@ private:
             double anchorX = 0.0;
             double anchorY = 0.0;
             std::chrono::steady_clock::time_point lastSeen;
-            // Corps situé sous le tag : écart avec la pointe du losange et hauteur, suivis avec le tag
+            // Corps situé sous le tag : écart avec la pointe du losange et dimensions suivies avec le tag
             double bodyGap = 0.0;
             double bodyHeight = 0.0;
+            double bodyOffX = 0.0;
+            double bodyOffY = 0.0;
+            double bodyW = 0.0;
+            double bodyH = 0.0;
             std::chrono::steady_clock::time_point bodySeen{};
             bool bodyComplete = false;
             std::chrono::steady_clock::time_point bodyCompleteSeen{};
@@ -4188,8 +4359,18 @@ private:
                 }
             }
             if (slotIdx < 0) {
-                // Aucune image : ne pas laisser une commande de calibration active sur le Titan Two
-                if (stickCalibrator_.active()) t2.send({1.0, 0.0, 0.0});
+                // Aucune image : remet le stick à zéro pour éviter qu'une ancienne commande continue de pousser
+                if (stickCalibrator_.active() || wasLocked || wasFiring || smoothRx != 0.0 || smoothRy != 0.0) {
+                    smoothRx = 0.0;
+                    smoothRy = 0.0;
+                    wasLocked = false;
+                    wasFiring = false;
+                    fireUntil = std::chrono::steady_clock::time_point{};
+                    const double recul = (recoilRecorder_.active() || stickCalibrator_.active()) ? 0.0 : recoilPct_.load();
+                    const double reculX = (recoilRecorder_.active() || stickCalibrator_.active()) ? 0.0 : recoilXPct_.load();
+                    const double rapide = (!stickCalibrator_.active() && rapidFire_.load()) ? 1.0 : 0.0;
+                    t2.send({1.0, 0.0, 0.0, recul, reculX, rapide, 0.0});
+                }
                 if (testActivePre) {
                     t2.send({1.0, kTestRotateStick, 0.0});
                     testRotateWasActive = true;
@@ -4289,11 +4470,6 @@ private:
                 }
             }
 
-            if (firstInfer) {
-                firstInfer = false;
-                annonce("Compilation moteur GPU (1er frame)...");
-            }
-
             const auto t0 = std::chrono::steady_clock::now();
             double echelle = 1.0;
             int padX = 0;
@@ -4359,7 +4535,7 @@ private:
                 const int x1 = std::max(0, rc.x - 8);
                 const int y1 = std::max(0, rc.y - 18);
                 const int x2 = std::min(frameW, rc.x + rc.width + 8);
-                const int y2 = std::min(frameH, rc.y + rc.height + 24);
+                const int y2 = std::min(frameH, rc.y + rc.height + 12);
                 if (x2 <= x1 || y2 <= y1) return false;
 
                 yellowPtsScratch.clear();
@@ -4439,7 +4615,7 @@ private:
                     const float minConf = isHeld ? kConfTagMaintain : kConfNametag;
                     double ax = tcx;
                     double ay = obj.rectangle.y + obj.rectangle.height;
-                    if (obj.confiance >= minConf && refineEnemyTagAnchor(obj.rectangle, isHeld ? 2 : 4, ax, ay)) {
+                    if (obj.confiance >= minConf && refineEnemyTagAnchor(obj.rectangle, isHeld ? 3 : 4, ax, ay)) {
                         tagsRects.push_back({obj.rectangle, ax, ay});
                     }
                 } else if (obj.type == KindObjet::TagAllie) {
@@ -4490,8 +4666,11 @@ private:
             int64_t bestAgeMs = 0;
             Cible bestCible{0.0, 0.0, false};
             std::vector<Cible> cibles;
-            // Corps de la cible retenue, pour le tir automatique : profondeurs mesurées sous le tag (px)
-            double aimDepth = 0.0, bodyTop = 0.0, bodyTall = 0.0;
+            // Corps et ancrage de la cible retenue, pour le tir automatique
+            double bestAnchorX = 0.0, bestAnchorY = 0.0;
+            double bodyTop = 0.0, bodyTall = 0.0;
+            bool bestHasBodyBox = false;
+            cv::Rect2d bestBodyRect{};
 
             const bool randOn = randomAimEnabled_.load();
             bool bestBodyComplete = false;
@@ -4531,9 +4710,14 @@ private:
                     found = true;
                     const bool bodyKnown = h.bodyHeight > 0.0 &&
                         std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - h.bodySeen).count() <= kBodyHoldMs;
-                    aimDepth = ty - h.anchorY;
+                    bestAnchorX = h.anchorX;
+                    bestAnchorY = h.anchorY;
                     bodyTop = h.bodyGap;
                     bodyTall = bodyKnown ? h.bodyHeight : 0.0;
+                    bestHasBodyBox = bodyKnown && h.bodyW > 0.0 && h.bodyH > 0.0;
+                    if (bestHasBodyBox) {
+                        bestBodyRect = cv::Rect2d(h.anchorX + h.bodyOffX, h.anchorY + h.bodyOffY, h.bodyW, h.bodyH);
+                    }
                 }
             }
             if (found) {
@@ -4546,40 +4730,41 @@ private:
             double errDx = 0.0;
             double errDy = 0.0;
             bool hasPred = false;
+            bool inRandomZone = false;
             double predX = 0.0;
             double predY = 0.0;
 
             const double gainMult = trackingGain_.load();
             const double effGainScale = std::min(kGainScalePx, roiRad);
+            // Commande stick uniquement sur détection fraîche (frame courante) : zéro poussée fantôme quand la cible meurt ou disparaît
+            const bool trackFresh = found && bestAgeMs == 0;
 
-            if (found && trackingActif_.load()) {
+            if (trackFresh && trackingActif_.load()) {
                 const auto nowFf = std::chrono::steady_clock::now();
-                // Mesure la vitesse de rapprochement (dErr/dt) sur les détections fraîches uniquement
-                if (bestAgeMs == 0) {
-                    if (hasPrevCible) {
-                        const double jumpDist = std::hypot(bestCible.x - prevCibleX, bestCible.y - prevCibleY);
-                        const double dtFf = std::chrono::duration<double>(nowFf - prevCibleTime).count();
-                        if (jumpDist > kTargetJumpPx || dtFf > 0.12) {
-                            dErrX = 0.0;
-                            dErrY = 0.0;
-                            randBlend = 0.0;
-                            inDeadzone = false;
-                        } else if (dtFf > 1e-4) {
-                            double rawDx = (bestCible.x - prevCibleX) / dtFf;
-                            double rawDy = (bestCible.y - prevCibleY) / dtFf;
-                            if (std::abs(rawDx) < kVelDeadzone) rawDx = 0.0;
-                            if (std::abs(rawDy) < kVelDeadzone) rawDy = 0.0;
-                            rawDx = std::clamp(rawDx, -kVelMaxPxS, kVelMaxPxS);
-                            rawDy = std::clamp(rawDy, -kVelMaxPxS, kVelMaxPxS);
-                            dErrX = kVelLissage * dErrX + (1.0 - kVelLissage) * rawDx;
-                            dErrY = kVelLissage * dErrY + (1.0 - kVelLissage) * rawDy;
-                        }
+                // Mesure la vitesse de rapprochement (dErr/dt) sur les détections fraîches
+                if (hasPrevCible) {
+                    const double jumpDist = std::hypot(bestCible.x - prevCibleX, bestCible.y - prevCibleY);
+                    const double dtFf = std::chrono::duration<double>(nowFf - prevCibleTime).count();
+                    if (jumpDist > kTargetJumpPx || dtFf > 0.12) {
+                        dErrX = 0.0;
+                        dErrY = 0.0;
+                        randBlend = 0.0;
+                        inDeadzone = false;
+                    } else if (dtFf > 1e-4) {
+                        double rawDx = (bestCible.x - prevCibleX) / dtFf;
+                        double rawDy = (bestCible.y - prevCibleY) / dtFf;
+                        if (std::abs(rawDx) < kVelDeadzone) rawDx = 0.0;
+                        if (std::abs(rawDy) < kVelDeadzone) rawDy = 0.0;
+                        rawDx = std::clamp(rawDx, -kVelMaxPxS, kVelMaxPxS);
+                        rawDy = std::clamp(rawDy, -kVelMaxPxS, kVelMaxPxS);
+                        dErrX = kVelLissage * dErrX + (1.0 - kVelLissage) * rawDx;
+                        dErrY = kVelLissage * dErrY + (1.0 - kVelLissage) * rawDy;
                     }
-                    prevCibleX = bestCible.x;
-                    prevCibleY = bestCible.y;
-                    prevCibleTime = nowFf;
-                    hasPrevCible = true;
                 }
+                prevCibleX = bestCible.x;
+                prevCibleY = bestCible.y;
+                prevCibleTime = nowFf;
+                hasPrevCible = true;
 
                 const double baseTargetX = bestCible.x;
                 const double baseTargetY = bestCible.y;
@@ -4611,6 +4796,15 @@ private:
                     }
                     predX += (cdx + randOsc.curX) * randBlend;
                     predY += (cdy + randOsc.curY) * randBlend;
+                    const double zcx = baseTargetX + cdx;
+                    const double zcy = baseTargetY + cdy;
+                    if (rMode == 3) {
+                        inRandomZone = std::abs(cx0 - zcx) <= rxZ + 4.0 && std::abs(cy0 - zcy) <= ryZ + 4.0;
+                    } else {
+                        const double nx = (cx0 - zcx) / std::max(1.0, rxZ + 4.0);
+                        const double ny = (cy0 - zcy) / std::max(1.0, ryZ + 4.0);
+                        inRandomZone = (nx * nx + ny * ny) <= 1.0;
+                    }
                 } else {
                     randOsc.reset();
                     randBlend = 0.0;
@@ -4620,18 +4814,22 @@ private:
 
                 errDx = predX - cx0;
                 errDy = predY - cy0;
-                // Retire le mouvement déjà commandé mais pas encore visible : évite de dépasser puis de tourner autour
+                // Retire le mouvement déjà commandé mais pas encore visible (uniquement dans le sens de l'écart,
+                // jusqu'à 100 % pour couper net avant de dépasser, sans jamais amplifier un rebond en sens inverse)
                 const double latency = latencyMs_.load() / 1000.0;
                 const bool compensate = latency > 0.0 && predictor.ready();
                 if (compensate) {
                     const auto [movedX, movedY] = predictor.pending(nowFf, latency);
-                    // Jamais plus de 80 % de l'écart : la commande ne s'annule ni ne s'inverse sur une estimation
-                    errDx -= std::clamp(0.8 * movedX, -0.8 * std::abs(errDx), 0.8 * std::abs(errDx));
-                    errDy -= std::clamp(0.8 * movedY, -0.8 * std::abs(errDy), 0.8 * std::abs(errDy));
+                    if (errDx * movedX > 0.0) {
+                        errDx -= std::copysign(std::min(std::abs(movedX), std::abs(errDx)), errDx);
+                    }
+                    if (errDy * movedY > 0.0) {
+                        errDy -= std::copysign(std::min(std::abs(movedY), std::abs(errDy)), errDy);
+                    }
                 }
                 const double rawDist = std::hypot(errDx, errDy);
 
-                // Hystérésis Schmitt : stop net sous 4 px, ne ré-engage qu'au-delà de 6.5 px (élimine les micro-cercles)
+                // Hystérésis Schmitt : stop net sous kStopDeadzonePx, ne ré-engage qu'au-delà de kStartDeadzonePx
                 if (inDeadzone) {
                     if (rawDist > kStartDeadzonePx) inDeadzone = false;
                 } else {
@@ -4640,22 +4838,23 @@ private:
 
                 if (!inDeadzone) {
                     // PD asymétrique :
-                    // - Rapprochement (err * dErr < 0) : freinage PD pur -> zéro dépassement / zéro cercles
-                    // - Fuite / strafe proche (err * dErr > 0) : boost de poursuite si activé
+                    // - Rapprochement (err * dErr < 0) : freinage PD toujours actif (atténué si l'anticipation du retard est élevée)
+                    // - Fuite / strafe proche (err * dErr > 0) : boost de poursuite (jamais vers le bas : évite de suivre un ennemi mort qui tombe)
                     const bool useChaseBoost = chaseBoostEnabled_.load();
+                    const double brakeSec = kBrakeSec * std::clamp(1.0 - (compensate ? latency / 0.070 : 0.0), 0.35, 1.0);
                     double effErrX = errDx;
                     double effErrY = errDy;
-                    if (!compensate && errDx * dErrX < 0.0) {
-                        const double brake = std::clamp(dErrX * kBrakeSec, -std::abs(errDx), std::abs(errDx));
+                    if (errDx * dErrX < 0.0) {
+                        const double brake = std::clamp(dErrX * brakeSec, -std::abs(errDx), std::abs(errDx));
                         effErrX += brake;
-                    } else if (useChaseBoost && errDx * dErrX > 0.0 && rawDist > 10.0) {
+                    } else if (useChaseBoost && errDx * dErrX > 0.0 && rawDist > 16.0) {
                         const double lead = std::clamp(dErrX * kChaseLeadSec, -kChaseMaxLeadPx, kChaseMaxLeadPx);
                         effErrX += lead;
                     }
-                    if (!compensate && errDy * dErrY < 0.0) {
-                        const double brake = std::clamp(dErrY * kBrakeSec, -std::abs(errDy), std::abs(errDy));
+                    if (errDy * dErrY < 0.0) {
+                        const double brake = std::clamp(dErrY * brakeSec, -std::abs(errDy), std::abs(errDy));
                         effErrY += brake;
-                    } else if (useChaseBoost && errDy * dErrY > 0.0 && rawDist > 10.0) {
+                    } else if (useChaseBoost && errDy * dErrY > 0.0 && errDy < 0.0 && rawDist > 16.0) {
                         const double lead = std::clamp(dErrY * kChaseLeadSec, -kChaseMaxLeadPx, kChaseMaxLeadPx);
                         effErrY += lead;
                     }
@@ -4674,7 +4873,7 @@ private:
                         ry = titan::clampStick((effErrY / effDist) * mag);
                     }
                 }
-            } else {
+            } else if (!found || !trackingActif_.load()) {
                 hasPrevCible = false;
                 dErrX = 0.0;
                 dErrY = 0.0;
@@ -4684,12 +4883,12 @@ private:
                 lastRandTime = std::chrono::steady_clock::now();
             }
 
-            if (found && trackingActif_.load()) {
+            if (trackFresh && trackingActif_.load()) {
                 smoothRx = kSmoothStick * smoothRx + (1.0 - kSmoothStick) * rx;
                 smoothRy = kSmoothStick * smoothRy + (1.0 - kSmoothStick) * ry;
                 wasLocked = true;
             } else {
-                // Arrêt net dès qu'aucun tag ennemi n'est verrouillé (pas de traîne)
+                // Arrêt net dès que le tag n'est plus vu sur la frame courante : le curseur reste exactement où il est
                 smoothRx = 0.0;
                 smoothRy = 0.0;
                 wasLocked = false;
@@ -4741,25 +4940,51 @@ private:
                 const double recul = (recording || calibrating) ? 0.0 : recoilPct_.load();
                 const double reculX = (recording || calibrating) ? 0.0 : recoilXPct_.load();
                 const double rapide = (!calibrating && rapidFire_.load()) ? 1.0 : 0.0;
-                // 7e valeur : tir automatique. Cible vue à l'instant et viseur dans la marge (élargie de moitié une
-                // fois le tir lancé, pour ne pas couper à chaque tremblement)
+                // 7e valeur : tir automatique (réglé par arme dans l'onglet Armes)
                 const bool allowed = autoFire_.load() && trackingActif_.load() && !recording && !calibrating;
                 const auto nowFire = std::chrono::steady_clock::now();
-                if (allowed && found && bestAgeMs <= 80) {
+                if (!allowed) {
+                    fireUntil = std::chrono::steady_clock::time_point{};
+                } else if (trackFresh) {
                     const double margin = autoFireRadiusPx_.load() * (wasFiring ? 1.5 : 1.0);
-                    // Viseur sur le point visé, ou déjà sur la tête ou le torse : inutile d'attendre le centrage
-                    const double depth = aimDepth - errDy; // position du viseur sous le tag
-                    const bool onBody = bodyTall > 0.0 && std::abs(errDx) <= 0.14 * bodyTall &&
-                                        depth >= bodyTop && depth <= bodyTop + 0.55 * bodyTall;
-                    if (onBody || std::hypot(errDx, errDy) <= margin) fireUntil = nowFire + std::chrono::milliseconds(autoFireBurstMs_.load());
+                    // 1) Viseur directement dans le rectangle ennemi (box corps complète)
+                    const bool onEnemyBox = bestHasBodyBox &&
+                                            cx0 >= (bestBodyRect.x - 4.0) &&
+                                            cx0 <= (bestBodyRect.x + bestBodyRect.width + 4.0) &&
+                                            cy0 >= (bestBodyRect.y - 4.0) &&
+                                            cy0 <= (bestBodyRect.y + bestBodyRect.height + 4.0);
+                    // 2) Fallback corps si hauteur connue sans box complète
+                    const double aimOffX = cx0 - bestAnchorX;
+                    const double depth = cy0 - bestAnchorY;
+                    const bool onBody = !onEnemyBox && bodyTall > 0.0 && std::abs(aimOffX) <= 0.18 * bodyTall &&
+                                        depth >= bodyTop && depth <= bodyTop + 0.65 * bodyTall;
+                    // 3) Dans la marge du point visé (ou de la zone aléatoire)
+                    const double distPred = std::hypot(errDx, errDy);
+                    const double distBase = std::hypot(bestCible.x - cx0, bestCible.y - cy0);
+                    const bool inMargin = (distPred <= margin || distBase <= margin || inRandomZone);
+                    // 4) En approche directe vers la cible : pré-tir ~90 ms avant d'entrer dans la marge (compense la latence gâchette)
+                    bool approachingTarget = false;
+                    if (!inMargin && hasPrevCible && distPred > margin && distPred <= std::max(margin * 2.2, 85.0)) {
+                        const double radialVel = (errDx * dErrX + errDy * dErrY) / std::max(1.0, distPred);
+                        if (radialVel < -60.0) {
+                            const double timeToMarginSec = (distPred - margin) / (-radialVel);
+                            if (timeToMarginSec <= 0.090) approachingTarget = true;
+                        }
+                    }
+                    if (onEnemyBox || onBody || inMargin || approachingTarget) {
+                        const int burstMs = std::max(40, autoFireBurstMs_.load());
+                        fireUntil = nowFire + std::chrono::milliseconds(burstMs);
+                    }
                 }
-                // La rafale se poursuit pendant sa durée minimale, même si le recul écarte un instant le viseur
+                // 8e valeur : auto-reload (1.0 quand les munitions passent sous le seuil configuré et option cochée)
+                const double recharger = (!recording && !calibrating && autoReloadSignal_.load()) ? 1.0 : 0.0;
+                // La rafale se poursuit pendant sa durée minimale configurée pour cette arme (résiste au flash du canon)
                 const bool fire = allowed && nowFire < fireUntil;
                 wasFiring = fire;
                 predictor.record(std::chrono::steady_clock::now(), sentRx, sentRy);
                 if (wasCalibrating && !calibrating) predictor.load(calibrationPath); // nouvelle calibration
                 wasCalibrating = calibrating;
-                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0});
+                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0, recharger});
             }
 
             // 4) APRÈS envoi Titan Two : body.vam uniquement si l'overlay visuel est actif (1 frame sur 2)
@@ -4770,7 +4995,7 @@ private:
             std::vector<cv::Rect> corpsAllies;
 
             const bool overlaysOn = showOverlays_.load();
-            const bool aimNeedsBody = (proportionalAim_.load() || randOn) && trackingActif_.load() && !heldEnemyTags.empty();
+            const bool aimNeedsBody = (proportionalAim_.load() || randOn || autoFire_.load()) && trackingActif_.load() && !heldEnemyTags.empty();
             bool needGeneric = false;
             bool needEnemies = false;
             bool needAllies = false;
@@ -4850,6 +5075,10 @@ private:
                         const double keep = recent ? 0.5 : 0.0; // lissage : évite que le point visé tremble
                         h.bodyGap = keep * h.bodyGap + (1.0 - keep) * (best->y - h.anchorY);
                         h.bodyHeight = keep * h.bodyHeight + (1.0 - keep) * height;
+                        h.bodyOffX = keep * h.bodyOffX + (1.0 - keep) * (best->x - h.anchorX);
+                        h.bodyOffY = keep * h.bodyOffY + (1.0 - keep) * (best->y - h.anchorY);
+                        h.bodyW = keep * h.bodyW + (1.0 - keep) * best->width;
+                        h.bodyH = keep * h.bodyH + (1.0 - keep) * best->height;
                         h.bodySeen = tEnd;
                     }
                 }
@@ -4986,7 +5215,6 @@ private:
     QLabel *randRectHValLbl_ = nullptr;
     QSlider *gainSlider_ = nullptr;
     QLabel *aimScopeLbl_ = nullptr;
-    std::function<void(const WeaponStore::Aim &)> showAim_;
     WeaponStore::Aim defaultAim_{1.0, false, 25, 350};
     QLabel *gainValLbl_ = nullptr;
     QPushButton *testPreviewBtn_ = nullptr;
@@ -5066,6 +5294,7 @@ private:
     std::atomic<bool> proportionalAim_{false}; // point visé en % de la hauteur du corps détecté
     bool proportionalBeforeRandom_ = false;    // mémorise proportionalAim_ avant activation du tir aléatoire
     std::atomic<int> aimBodyPct_{8};           // 0 = haut du corps, 100 = bas
+    std::atomic<Demarrage> demarrage_{Demarrage::EnCours};
     std::thread weaponNameThread_;
     std::mutex weaponNameMutex_;
     QString weaponName_; // dernier nom lu à l'écran
@@ -5075,8 +5304,12 @@ private:
     int ammoCandidate_ = -1, ammoStable_ = -1;
     std::chrono::steady_clock::time_point ammoSince_{};
     std::map<QString, int> magSize_;
-    bool reloadShowing_ = false;
+    WeaponStore magStore_{QString::fromStdString((getExecutableDir() / "recoil" / "armes.json").u8string())};
+    QTimer *reloadOffTimer_ = nullptr;
     bool reloadActive_ = false; // chargeur sous le seuil au passage précédent
+    std::chrono::steady_clock::time_point weaponSince_{}, belowSince_{};
+    bool autoReloadWasLow_ = false;
+    std::atomic<bool> autoReloadSignal_{false}; // 1.0 envoyé au GPC quand auto-reload actif et seuil atteint
     std::chrono::steady_clock::time_point reloadLowSince_{};
     bool noticeLoaded_ = false;
     std::atomic<int> latencyMs_{60};           // retard compensé par la visée (0 = désactivé)
@@ -5093,6 +5326,9 @@ private:
     QImage noticeImg_; // protégé par hudMutex_
     QTimer *noticeTimer_ = nullptr;
     std::atomic<bool> noticeDirty_{false}, noticeVisible_{false}, showZone_{false};
+    QImage reloadImg_; // protégé par hudMutex_
+    std::atomic<bool> reloadDirty_{false}, reloadVisible_{false};
+    std::atomic<int> reloadPosition_{4};
     std::atomic<int> noticePosition_{1}, zoneX_{1620}, zoneY_{990}, zoneW_{162};
     RecoilRecorder recoilRecorder_;
     StickCalibrator stickCalibrator_;
@@ -5195,11 +5431,24 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    SplashScreen splash;
+    splash.show();
+    app.processEvents();
+
     Fenetre fenetre(camIndex, titanIndex, gpuIndex);
 #ifdef _WIN32
     applyDarkTitleBar(&fenetre);
 #endif
-    fenetre.showMaximized(); // fenêtre Windows agrandie, panneaux visibles
+    // La fenêtre principale ne s'ouvre qu'une fois les modèles prêts (en cas d'échec aussi, pour lire le journal)
+    QTimer attente;
+    QObject::connect(&attente, &QTimer::timeout, &app, [&]() {
+        splash.setEtat(fenetre.etatDemarrage());
+        if (fenetre.demarrage() == Fenetre::Demarrage::EnCours) return;
+        attente.stop();
+        fenetre.showMaximized(); // fenêtre Windows agrandie, panneaux visibles
+        splash.close();
+    });
+    attente.start(100);
     const int rc = app.exec();
 #ifdef _WIN32
     timeEndPeriod(1);

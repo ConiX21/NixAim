@@ -72,6 +72,13 @@ public:
             cachePath = std::filesystem::current_path() / "build" / "trt_cache";
 #endif
             std::error_code ec;
+            // Un dossier de cache par modèle. Chargés depuis la RAM (.vam), deux modèles de même architecture
+            // obtiennent la même clé de cache : l'un reprend le moteur de l'autre (plantage dans nvcuda64.dll).
+            // Taille + date du fichier : un modèle ré-entraîné ne réutilise pas l'ancien moteur.
+            const std::filesystem::path fichier = std::filesystem::u8path(modele);
+            const auto octets = std::filesystem::file_size(fichier, ec);
+            const auto date = std::filesystem::last_write_time(fichier, ec).time_since_epoch().count();
+            cachePath /= fichier.stem().string() + "_" + std::to_string(octets) + "_" + std::to_string(date);
             std::filesystem::create_directories(cachePath, ec);
             const std::string cacheDir = cachePath.string();
 

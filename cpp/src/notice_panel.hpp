@@ -8,6 +8,7 @@
 #include <QFontDatabase>
 #include <QComboBox>
 #include "ui_kit.hpp"
+#include "sound_alert.hpp"
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
@@ -30,8 +31,13 @@ struct NoticeConfig {
     bool reloadBlink = false;  // clignotement
     int reloadBlinkMs = 400;   // durée allumé, puis éteint (ms)
     bool reload = true;        // message « RELOAD » quand le chargeur est presque vide
+    bool autoReload = false;   // déclenche automatiquement le rechargement via le Titan Two au seuil
+    bool reloadSound = false;  // signal sonore quand le seuil est atteint
+    int soundKind = 1;         // 0=bip, 1=double bip, 2=alarme
+    int soundVolume = 50;      // %
     int reloadPct = 25;        // seuil, en % du chargeur
     int zoneX = 1620, zoneY = 990, zoneW = 162; // repère 1920x1080, hauteur fixe 32
+    bool range = false; // mode Stand de tir : la zone ci-dessus est alors celle du stand
 };
 
 class NoticePanel : public QWidget {
@@ -39,26 +45,16 @@ public:
     using Changed = std::function<void(const NoticeConfig &)>;
 
     NoticePanel(const QString &iniPath, Changed changed, std::function<void()> preview,
-                std::function<QString()> readName, QWidget *parent = nullptr)
+                std::function<QString()> readName, std::function<int()> readAmmo, std::function<void()> forgetMags,
+                QWidget *parent = nullptr)
         : QWidget(parent), iniPath_(iniPath), changed_(std::move(changed)) {
         load();
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(6);
 
-        auto *enable = check("Afficher le message", cfg_.enabled, lay);
-        connect(enable, &QCheckBox::toggled, this, [this](bool v) { cfg_.enabled = v; apply(); });
-
-        auto *pos = new QComboBox(this);
-        pos->setFocusPolicy(Qt::NoFocus);
-        pos->addItems({"Haut-Gauche", "Haut-Centre", "Haut-Droite", "Bas-Gauche", "Bas-Centre", "Bas-Droite"});
-        pos->setCurrentIndex(cfg_.position);
-        lay->addWidget(pos);
-        connect(pos, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int v) { cfg_.position = v; apply(); });
-
-        slider("Opacité", " %", 10, 100, cfg_.opacity, lay);
-
-        auto *fontLbl = new QLabel("Police du message", this);
+        // « Style des messages » : commun au message d'arme, aux consignes et au RELOAD
+        auto *fontLbl = new QLabel("Police", this);
         fontLbl->setObjectName("muted");
         lay->addWidget(fontLbl);
         auto *font = new QComboBox(this);
@@ -70,36 +66,95 @@ public:
                          "dossier « fonts » à côté de VectorAim.exe, puis relancez.");
         lay->addWidget(font);
         connect(font, &QComboBox::currentTextChanged, this, [this](const QString &v) { cfg_.font = v; apply(); });
-
-        auto *reload = check("Message RELOAD", cfg_.reload, lay);
-        reload->setToolTip("Affiché quand le chargeur est presque vide.");
-        connect(reload, &QCheckBox::toggled, this, [this](bool v) { cfg_.reload = v; apply(); });
-        slider("Seuil", " % du chargeur", 5, 80, cfg_.reloadPct, lay);
-        slider("Taille du RELOAD", " px", 16, 96, cfg_.reloadSize, lay);
-        slider("Hauteur du RELOAD", " px depuis le haut", 0, 1040, cfg_.reloadY, lay);
-        auto *hold = check("Tant que sous le seuil", cfg_.reloadHold, lay);
-        hold->setToolTip("Coché : affiché tant que les balles restent sous le seuil. Décoché : affiché 3 s.");
-        connect(hold, &QCheckBox::toggled, this, [this](bool v) { cfg_.reloadHold = v; apply(); });
-        auto *blink = check("Faire clignoter", cfg_.reloadBlink, lay);
-        connect(blink, &QCheckBox::toggled, this, [this](bool v) { cfg_.reloadBlink = v; apply(); });
-        slider("Rythme du clignotement", " ms", 100, 1000, cfg_.reloadBlinkMs, lay);
-
+        slider("Opacité", " %", 10, 100, cfg_.opacity, lay);
         auto *row = new QHBoxLayout();
         auto *color = button("Couleur...", row);
-        auto *test = button("Tester le message", row);
+        auto *test = button("Tester", row);
         lay->addLayout(row);
         const auto paint = [this, color]() {
             color->setStyleSheet(QString("border-left: 14px solid %1;").arg(cfg_.color.name()));
         };
         paint();
         connect(color, &QPushButton::clicked, this, [this, paint]() {
-            const QColor c = QColorDialog::getColor(cfg_.color, this, "Couleur du message");
+            const QColor c = QColorDialog::getColor(cfg_.color, this, "Couleur des messages");
             if (!c.isValid()) return;
             cfg_.color = c;
             paint();
             apply();
         });
         connect(test, &QPushButton::clicked, this, [preview = std::move(preview)]() { preview(); });
+
+        // « Message d'arme » : interrupteur dans le titre de la carte, position dessous
+        messageBox_ = new QWidget(this);
+        auto *messageLay = box(messageBox_);
+        auto *pos = new QComboBox(messageBox_);
+        pos->setFocusPolicy(Qt::NoFocus);
+        pos->addItems({"Haut-Gauche", "Haut-Centre", "Haut-Droite", "Bas-Gauche", "Bas-Centre", "Bas-Droite"});
+        pos->setCurrentIndex(cfg_.position);
+        messageLay->addWidget(pos);
+        connect(pos, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int v) { cfg_.position = v; apply(); });
+        messageSwitch_ = titleSwitch(cfg_.enabled);
+        connect(messageSwitch_, &QCheckBox::toggled, this, [this](bool v) {
+            cfg_.enabled = v;
+            refreshVisibility();
+            apply();
+        });
+
+        // « RELOAD »
+        reloadBox_ = new QWidget(this);
+        auto *reloadLay = box(reloadBox_);
+        slider("Seuil", " % du chargeur", 5, 80, cfg_.reloadPct, reloadLay);
+        auto *autoRel = check("Auto reload (Titan Two)", cfg_.autoReload, reloadLay);
+        autoRel->setToolTip("Envoie automatiquement un appui court sur Recharger (Carré / X) au script GPC dès que le seuil est atteint.");
+        connect(autoRel, &QCheckBox::toggled, this, [this](bool v) { cfg_.autoReload = v; apply(); });
+        slider("Taille", " px", 16, 96, cfg_.reloadSize, reloadLay);
+        slider("Hauteur", " px depuis le haut", 0, 1040, cfg_.reloadY, reloadLay);
+        auto *hold = check("Tant que sous le seuil", cfg_.reloadHold, reloadLay);
+        hold->setToolTip("Coché : affiché tant que les balles restent sous le seuil. Décoché : affiché 3 s.");
+        connect(hold, &QCheckBox::toggled, this, [this](bool v) { cfg_.reloadHold = v; apply(); });
+        auto *blink = check("Faire clignoter", cfg_.reloadBlink, reloadLay);
+        rhythmBox_ = new QWidget(reloadBox_);
+        slider("Rythme", " ms", 100, 1000, cfg_.reloadBlinkMs, box(rhythmBox_));
+        reloadLay->addWidget(rhythmBox_);
+        connect(blink, &QCheckBox::toggled, this, [this](bool v) {
+            cfg_.reloadBlink = v;
+            refreshVisibility();
+            apply();
+        });
+        auto *bell = check("Signal sonore", cfg_.reloadSound, reloadLay);
+        bell->setToolTip("Un son quand le seuil est atteint, sur la sortie audio du PC.");
+        soundBox_ = new QWidget(reloadBox_);
+        auto *soundLay = box(soundBox_);
+        auto *kind = new QComboBox(soundBox_);
+        kind->setFocusPolicy(Qt::NoFocus);
+        kind->addItems({"Bip", "Double bip", "Alarme"});
+        kind->setCurrentIndex(cfg_.soundKind);
+        soundLay->addWidget(kind);
+        slider("Volume", " %", 5, 100, cfg_.soundVolume, soundLay);
+        auto *listen = button("Écouter", nullptr);
+        soundLay->addWidget(listen);
+        reloadLay->addWidget(soundBox_);
+        connect(listen, &QPushButton::clicked, this, [this]() { sound::play(cfg_.soundKind, cfg_.soundVolume); });
+        connect(kind, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int v) {
+            cfg_.soundKind = v;
+            apply();
+            sound::play(cfg_.soundKind, cfg_.soundVolume);
+        });
+        connect(bell, &QCheckBox::toggled, this, [this](bool v) {
+            cfg_.reloadSound = v;
+            refreshVisibility();
+            apply();
+        });
+        auto *forget = button("Oublier les tailles de chargeur", nullptr);
+        forget->setToolTip("À utiliser si le RELOAD se déclenche au mauvais moment.");
+        reloadLay->addWidget(forget);
+        connect(forget, &QPushButton::clicked, this, [forgetMags = std::move(forgetMags)]() { forgetMags(); });
+        reloadSwitch_ = titleSwitch(cfg_.reload);
+        connect(reloadSwitch_, &QCheckBox::toggled, this, [this](bool v) {
+            cfg_.reload = v;
+            refreshVisibility();
+            apply();
+        });
 
         // Bloc séparé : la zone de lecture se range avec les armes
         zoneBox_ = new QWidget(this);
@@ -108,8 +163,11 @@ public:
         zoneLay->setSpacing(6);
         auto *seen = new QLabel(zoneBox_);
         seen->setObjectName("muted");
+        seen->setWordWrap(true);
         zoneLay->addWidget(seen);
 
+        auto *range = check("Mode Stand de tir", cfg_.range, zoneLay);
+        range->setToolTip("Le stand de tir et le jeu normal gardent chacun leur zone de lecture.");
         auto *show = check("Montrer la zone sur la vidéo", cfg_.showZone, zoneLay);
         auto *fineLay = ui::fold("Ajuster la zone", zoneLay);
         connect(show, &QCheckBox::toggled, this, [this](bool v) { cfg_.showZone = v; apply(); });
@@ -127,11 +185,27 @@ public:
             w->setValue(d.zoneW);
         });
 
+        connect(range, &QCheckBox::toggled, this, [this, x, y, w](bool on) {
+            // Lire la zone de l'autre mode avant de toucher aux curseurs : chaque changement est enregistré
+            const Zone target = on ? rangeZone_ : normalZone_;
+            cfg_.range = on;
+            cfg_.zoneX = target.x;
+            cfg_.zoneY = target.y;
+            cfg_.zoneW = target.w;
+            x->setValue(target.x);
+            y->setValue(target.y);
+            w->setValue(target.w);
+            apply();
+        });
+
         auto *timer = new QTimer(this);
-        connect(timer, &QTimer::timeout, this, [seen, readName = std::move(readName)]() {
+        connect(timer, &QTimer::timeout, this,
+                [seen, readName = std::move(readName), readAmmo = std::move(readAmmo)]() {
             if (!seen->isVisible()) return;
             const QString name = readName();
-            seen->setText("Texte lu : " + (name.isEmpty() ? QString("(rien)") : name));
+            const int ammo = readAmmo();
+            seen->setText("Nom lu : " + (name.isEmpty() ? QString("(rien)") : name) + "\nMunitions lues : " +
+                          (ammo < 0 ? QString("(rien)") : QString::number(ammo)));
         });
         timer->start(600);
 
@@ -140,6 +214,18 @@ public:
 
     const NoticeConfig &config() const { return cfg_; }
     QWidget *zoneBox() const { return zoneBox_; }
+    QWidget *messageBox() const { return messageBox_; }
+    QWidget *messageSwitch() const { return messageSwitch_; }
+    QWidget *reloadBox() const { return reloadBox_; }
+    QWidget *reloadSwitch() const { return reloadSwitch_; }
+
+    // Les réglages d'une fonction désactivée sont masqués ; à appeler une fois les blocs placés dans leurs cartes
+    void refreshVisibility() {
+        messageBox_->setVisible(cfg_.enabled);
+        reloadBox_->setVisible(cfg_.reload);
+        rhythmBox_->setVisible(cfg_.reloadBlink);
+        soundBox_->setVisible(cfg_.reloadSound);
+    }
 
 private:
     // Polices ajoutées par l'utilisateur (dossier « fonts »), puis polices Windows au style « jeu »
@@ -157,6 +243,20 @@ private:
         }
         out.removeDuplicates();
         return out;
+    }
+
+    static QVBoxLayout *box(QWidget *widget) {
+        auto *l = new QVBoxLayout(widget);
+        l->setContentsMargins(0, 0, 0, 0);
+        l->setSpacing(6);
+        return l;
+    }
+
+    QCheckBox *titleSwitch(bool value) {
+        auto *c = new ToggleSwitch("", this);
+        c->setChecked(value);
+        c->setFocusPolicy(Qt::NoFocus);
+        return c;
     }
 
     QCheckBox *check(const QString &text, bool value, QVBoxLayout *lay) {
@@ -200,15 +300,26 @@ private:
         if (c.isValid()) cfg_.color = c;
         cfg_.font = s.value("notice/font", cfg_.font).toString();
         cfg_.reload = s.value("notice/reload", cfg_.reload).toBool();
+        cfg_.autoReload = s.value("notice/autoReload", cfg_.autoReload).toBool();
         cfg_.reloadHold = s.value("notice/reloadHold", cfg_.reloadHold).toBool();
         cfg_.reloadBlink = s.value("notice/reloadBlink", cfg_.reloadBlink).toBool();
         cfg_.reloadBlinkMs = std::clamp(s.value("notice/reloadBlinkMs", cfg_.reloadBlinkMs).toInt(), 100, 1000);
         cfg_.reloadSize = std::clamp(s.value("notice/reloadSize", cfg_.reloadSize).toInt(), 16, 96);
         cfg_.reloadY = std::clamp(s.value("notice/reloadY", cfg_.reloadY).toInt(), 0, 1040);
+        cfg_.reloadSound = s.value("notice/reloadSound", cfg_.reloadSound).toBool();
+        cfg_.soundKind = std::clamp(s.value("notice/soundKind", cfg_.soundKind).toInt(), 0, 2);
+        cfg_.soundVolume = std::clamp(s.value("notice/soundVolume", cfg_.soundVolume).toInt(), 5, 100);
         cfg_.reloadPct = std::clamp(s.value("notice/reloadPct", cfg_.reloadPct).toInt(), 5, 80);
-        cfg_.zoneX = s.value("ocr/x", cfg_.zoneX).toInt();
-        cfg_.zoneY = s.value("ocr/y", cfg_.zoneY).toInt();
-        cfg_.zoneW = s.value("ocr/w", cfg_.zoneW).toInt();
+        normalZone_ = {s.value("ocr/x", cfg_.zoneX).toInt(), s.value("ocr/y", cfg_.zoneY).toInt(),
+                       s.value("ocr/w", cfg_.zoneW).toInt()};
+        // Au premier usage, le stand part de la zone du jeu normal
+        rangeZone_ = {s.value("ocr/standX", normalZone_.x).toInt(), s.value("ocr/standY", normalZone_.y).toInt(),
+                      s.value("ocr/standW", normalZone_.w).toInt()};
+        cfg_.range = s.value("ocr/stand", cfg_.range).toBool();
+        const Zone &active = cfg_.range ? rangeZone_ : normalZone_;
+        cfg_.zoneX = active.x;
+        cfg_.zoneY = active.y;
+        cfg_.zoneW = active.w;
     }
 
     void apply() {
@@ -219,20 +330,34 @@ private:
         s.setValue("notice/color", cfg_.color.name());
         s.setValue("notice/font", cfg_.font);
         s.setValue("notice/reload", cfg_.reload);
+        s.setValue("notice/autoReload", cfg_.autoReload);
         s.setValue("notice/reloadHold", cfg_.reloadHold);
         s.setValue("notice/reloadBlink", cfg_.reloadBlink);
         s.setValue("notice/reloadBlinkMs", cfg_.reloadBlinkMs);
         s.setValue("notice/reloadSize", cfg_.reloadSize);
         s.setValue("notice/reloadY", cfg_.reloadY);
         s.setValue("notice/reloadPct", cfg_.reloadPct);
-        s.setValue("ocr/x", cfg_.zoneX);
-        s.setValue("ocr/y", cfg_.zoneY);
-        s.setValue("ocr/w", cfg_.zoneW);
+        s.setValue("notice/reloadSound", cfg_.reloadSound);
+        s.setValue("notice/soundKind", cfg_.soundKind);
+        s.setValue("notice/soundVolume", cfg_.soundVolume);
+        (cfg_.range ? rangeZone_ : normalZone_) = {cfg_.zoneX, cfg_.zoneY, cfg_.zoneW};
+        s.setValue("ocr/stand", cfg_.range);
+        s.setValue("ocr/x", normalZone_.x);
+        s.setValue("ocr/y", normalZone_.y);
+        s.setValue("ocr/w", normalZone_.w);
+        s.setValue("ocr/standX", rangeZone_.x);
+        s.setValue("ocr/standY", rangeZone_.y);
+        s.setValue("ocr/standW", rangeZone_.w);
         changed_(cfg_);
     }
 
+    struct Zone {
+        int x, y, w;
+    };
+    Zone normalZone_{1620, 990, 162}, rangeZone_{1620, 990, 162};
     QString iniPath_;
     Changed changed_;
     NoticeConfig cfg_;
-    QWidget *zoneBox_ = nullptr;
+    QWidget *zoneBox_ = nullptr, *messageBox_ = nullptr, *reloadBox_ = nullptr, *rhythmBox_ = nullptr, *soundBox_ = nullptr;
+    QCheckBox *messageSwitch_ = nullptr, *reloadSwitch_ = nullptr;
 };

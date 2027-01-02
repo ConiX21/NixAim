@@ -13,12 +13,30 @@ fix32 demande = 0.0; // temoin allume par le combo Accroche
 fix32 ma_gachette = 0.0; // 1 = tu appuies toi-meme sur R2
 fix32 avant = 0.0;       // etat de ma_gachette au tour precedent
 fix32 auto_tir = 0.0; // 1 = tir automatique en cours (L2 maintenu)
+fix32 recharger = 0.0;       // 1 = seuil munitions atteint, VectorAim demande un rechargement
+fix32 avant_recharger = 0.0; // etat precedent pour ne declencher qu'un seul appui court
+
+// Appui court sur Carre / X (BUTTON_17) pour recharger sans ramasser d'arme au sol
+combo Recharger {
+    set_val(BUTTON_5, 0.0);
+    set_val(BUTTON_17, 100.0);
+    wait(80);
+    set_val(BUTTON_17, 0.0);
+    wait(40);
+}
 
 // Reste active 120 ms apres la derniere demande : le tir s'arrete si VectorAim n'envoie plus
 combo Accroche {
     demande = 1.0;
     wait(120);
     demande = 0.0;
+}
+
+// Securite : remet aim_x / aim_y a 0 si aucun paquet VectorAim n'arrive pendant 60 ms
+combo AimWatchdog {
+    wait(60);
+    aim_x = 0.0;
+    aim_y = 0.0;
 }
 
 // Relache R2 un instant, pour que ton appui soit vu comme un nouveau tir
@@ -45,6 +63,7 @@ main {
             gcv_read(16, &recul_x);
             gcv_read(20, &rapide);
             gcv_read(24, &tir);
+            gcv_read(28, &recharger);
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
@@ -52,14 +71,25 @@ main {
             recul_x = 0.0;
             rapide = 0.0;
             tir = 0.0;
+            recharger = 0.0;
         }
-        // A chaque paquet recu : relance ou coupe la demande de tir
+        // A chaque paquet recu : relance ou coupe la demande de tir et la securite visee
+        if (aim_x != 0.0 || aim_y != 0.0) {
+            combo_restart(AimWatchdog);
+        } else {
+            combo_stop(AimWatchdog);
+        }
         if (tir == 1.0) {
             combo_restart(Accroche);
         } else {
             combo_stop(Accroche);
             demande = 0.0;
         }
+        // Rechargement automatique : un seul appui court au passage sous le seuil
+        if (recharger == 1.0 && avant_recharger == 0.0) {
+            combo_restart(Recharger);
+        }
+        avant_recharger = recharger;
     }
 
     // Ta gachette est prioritaire sur le tir automatique
@@ -104,5 +134,10 @@ main {
         if (out_y != 0.0) {
             set_val(STICK_1_Y, clamp(get_actual(STICK_1_Y) + out_y, -100.0, 100.0));
         }
+    } else {
+        // L2 relache : efface toute ancienne commande de visee pour eviter un a-coup a la prochaine visee
+        aim_x = 0.0;
+        aim_y = 0.0;
+        combo_stop(AimWatchdog);
     }
 }

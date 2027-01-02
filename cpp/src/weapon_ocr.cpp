@@ -89,6 +89,14 @@ cv::Rect findText(const cv::Mat &gray, double scale) {
     return cv::Rect(best.x - left, best.y - m, best.width + left + m, best.height + 2 * m) & cv::Rect(0, 0, gray.cols, gray.rows);
 }
 
+// Vrai si quelques pixels à peine diffèrent (le bruit de capture ne compte pas)
+bool sameImage(const cv::Mat &a, const cv::Mat &b) {
+    if (a.empty() || a.size() != b.size() || a.type() != b.type()) return false;
+    cv::Mat diff;
+    cv::absdiff(a, b, diff);
+    return cv::countNonZero(diff.reshape(1) > 30) < 12;
+}
+
 } // namespace
 
 std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
@@ -98,7 +106,10 @@ std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
         if (crop_.empty() || std::chrono::steady_clock::now() - stamp_ > std::chrono::seconds(2)) return {};
         crop = crop_.clone();
     }
+    if (sameImage(crop, seenName_)) return lastName_;
     if (!ensureApi(tessdata)) return {};
+    seenName_ = crop.clone();
+    lastName_.clear();
 
     // Texte clair sur fond variable -> texte noir sur blanc, agrandi
     if (crop.channels() != 1) cv::cvtColor(crop, crop, cv::COLOR_BGR2GRAY);
@@ -123,7 +134,8 @@ std::string WeaponOcr::read(const std::filesystem::path &tessdata) {
     }
     while (!out.empty() && !std::isalnum(static_cast<unsigned char>(out.back()))) out.pop_back();
     while (!out.empty() && !std::isalnum(static_cast<unsigned char>(out.front())) && out.front() != '.') out.erase(out.begin());
-    return out.size() >= 2 ? out : std::string();
+    if (out.size() >= 2) lastName_ = out;
+    return lastName_;
 }
 
 bool WeaponOcr::ensureApi(const std::filesystem::path &tessdata) {
@@ -142,7 +154,10 @@ int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
         if (ammo_.empty() || std::chrono::steady_clock::now() - stamp_ > std::chrono::seconds(2)) return -1;
         crop = ammo_.clone();
     }
+    if (sameImage(crop, seenAmmo_)) return lastAmmo_;
     if (!ensureApi(tessdata)) return -1;
+    seenAmmo_ = crop.clone();
+    lastAmmo_ = -1;
     // Canal le plus lumineux : un compteur rouge (chargeur presque vide) reste visible
     if (crop.channels() != 1) {
         std::vector<cv::Mat> ch;
@@ -185,7 +200,7 @@ int WeaponOcr::readAmmo(const std::filesystem::path &tessdata) {
         for (const char *p = raw.get(); *p; ++p) {
             if (std::isdigit(static_cast<unsigned char>(*p))) out += *p;
         }
-        if (!out.empty() && out.size() <= 3) return std::stoi(out);
+        if (!out.empty() && out.size() <= 3) return lastAmmo_ = std::stoi(out);
     }
     return -1;
 }

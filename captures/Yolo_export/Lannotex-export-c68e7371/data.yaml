@@ -1,0 +1,9 @@
+# Ultralytics YOLO dataset exported by Lannotex.
+# Train:  yolo detect train data=data.yaml model=yolo11n.pt
+# Update 'path' if you move this folder.
+path: "C:\\projects\\Robot IA Vision\\captures\\Yolo_export\\Lannotex-export-c68e7371"
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: "soldat"

@@ -17,6 +17,7 @@
 #include <QPushButton>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -57,23 +58,24 @@ public:
         select(current());
     }
 
-    // Réglage modifié par l'utilisateur : gardé dans l'arme en main. false = aucune arme choisie
+    // Vitesse modifiée dans l'onglet Visée : gardée dans l'arme en main sans écraser ses réglages de tir auto.
     bool storeAim(const WeaponStore::Aim &aim) {
         const QString name = current();
         if (name.isEmpty()) return false;
         WeaponStore::Weapon w = store_.get(name);
-        w.aim = aim;
+        w.aim.gain = aim.gain;
         if (!store_.put(name, w)) say("ERREUR : impossible d'écrire armes.json.");
-        showAutoFire(aim.autoFire);
         return true;
     }
 
     RecoilPanel(RecoilRecorder &recorder, StickCalibrator &calibrator, std::atomic<double> &recoilPct,
                 std::atomic<double> &recoilXPct, std::atomic<bool> &rapidFire,
+                std::atomic<bool> &autoFire, std::atomic<int> &autoFireRadiusPx, std::atomic<int> &autoFireBurstMs,
                 const std::filesystem::path &dir, const QString &iniPath, Log log, ReadName readName,
                 QWidget *parent = nullptr)
-        : QWidget(parent), recorder_(recorder), calibrator_(calibrator), recoilPct_(recoilPct), recoilXPct_(recoilXPct), rapidFire_(rapidFire), dir_(dir),
-          iniPath_(iniPath), log_(std::move(log)), readName_(std::move(readName)), store_(path("armes.json")) {
+        : QWidget(parent), recorder_(recorder), calibrator_(calibrator), recoilPct_(recoilPct), recoilXPct_(recoilXPct),
+          rapidFire_(rapidFire), autoFire_(autoFire), autoFireRadiusPx_(autoFireRadiusPx), autoFireBurstMs_(autoFireBurstMs),
+          dir_(dir), iniPath_(iniPath), log_(std::move(log)), readName_(std::move(readName)), store_(path("armes.json")) {
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(6);
@@ -112,16 +114,89 @@ public:
         lay->addWidget(rapidBox_);
 
         autoBox_ = new ToggleSwitch("Tir automatique", this);
-        autoBox_->setToolTip("L2 maintenu : tire quand la cible est accrochée. Réglage propre à cette arme ; "
-                             "marge et rafale dans l'onglet Visée.");
+        autoBox_->setToolTip("L2 maintenu : tire automatiquement quand la cible est accrochée. Réglage propre à cette arme.");
         lay->addWidget(autoBox_);
-        connect(autoBox_, &QCheckBox::toggled, this, [this](bool on) {
-            if (current().isEmpty() || !liveAim_) return;
-            WeaponStore::Aim aim = liveAim_();
-            aim.autoFire = on;
-            storeAim(aim);
-            if (applyAim_) applyAim_(current(), &aim); // l'onglet Visée suit
+
+        autoFireBox_ = new QWidget(this);
+        auto *afLay = new QVBoxLayout(autoFireBox_);
+        afLay->setContentsMargins(0, 0, 0, 0);
+        afLay->setSpacing(6);
+
+        auto *fireRow = new QHBoxLayout();
+        auto *fireLbl = new QLabel("Marge de tir autour du point", autoFireBox_);
+        fireLbl->setObjectName("muted");
+        fireValLbl_ = new QLabel("25 px", autoFireBox_);
+        fireValLbl_->setObjectName("value");
+        fireRow->addWidget(fireLbl);
+        fireRow->addStretch(1);
+        fireRow->addWidget(fireValLbl_);
+        afLay->addLayout(fireRow);
+
+        fireSlider_ = new QSlider(Qt::Horizontal, autoFireBox_);
+        fireSlider_->setRange(5, 80);
+        fireSlider_->setValue(25);
+        fireSlider_->setFocusPolicy(Qt::NoFocus);
+        afLay->addWidget(fireSlider_);
+
+        auto *burstRow = new QHBoxLayout();
+        auto *burstLbl = new QLabel("Durée minimale de la rafale", autoFireBox_);
+        burstLbl->setObjectName("muted");
+        burstValLbl_ = new QLabel("350 ms", autoFireBox_);
+        burstValLbl_->setObjectName("value");
+        burstRow->addWidget(burstLbl);
+        burstRow->addStretch(1);
+        burstRow->addWidget(burstValLbl_);
+        afLay->addLayout(burstRow);
+
+        burstSlider_ = new QSlider(Qt::Horizontal, autoFireBox_);
+        burstSlider_->setRange(0, 1500);
+        burstSlider_->setSingleStep(50);
+        burstSlider_->setValue(350);
+        burstSlider_->setFocusPolicy(Qt::NoFocus);
+        afLay->addWidget(burstSlider_);
+
+        lay->addWidget(autoFireBox_);
+        autoFireBox_->setVisible(false);
+
+        const auto saveWeaponAutoFire = [this](bool logToggle) {
+            const QString name = current();
+            if (name.isEmpty()) return;
+            WeaponStore::Weapon w = store_.get(name);
+            w.aim.autoFire = autoBox_->isChecked();
+            w.aim.radius = fireSlider_->value();
+            w.aim.burst = burstSlider_->value();
+            if (!store_.put(name, w)) {
+                say("ERREUR : impossible d'écrire armes.json.");
+                return;
+            }
+            autoFire_.store(w.aim.autoFire);
+            autoFireRadiusPx_.store(w.aim.radius);
+            autoFireBurstMs_.store(w.aim.burst);
+            if (logToggle) {
+                log_(QString("[Aim] Tir automatique (%1) : %2 (marge %3 px, rafale %4 ms)")
+                         .arg(name)
+                         .arg(w.aim.autoFire ? "ACTIVE" : "DESACTIVE")
+                         .arg(w.aim.radius)
+                         .arg(w.aim.burst));
+            }
+        };
+
+        connect(autoBox_, &QCheckBox::toggled, this, [this, saveWeaponAutoFire](bool on) {
+            autoFireBox_->setVisible(on && !current().isEmpty());
+            saveWeaponAutoFire(true);
         });
+        connect(fireSlider_, &QSlider::valueChanged, this, [this, saveWeaponAutoFire](int v) {
+            autoFireRadiusPx_.store(v);
+            fireValLbl_->setText(QString("%1 px").arg(v));
+            if (!fireSlider_->isSliderDown()) saveWeaponAutoFire(false);
+        });
+        connect(fireSlider_, &QSlider::sliderReleased, this, [saveWeaponAutoFire]() { saveWeaponAutoFire(true); });
+        connect(burstSlider_, &QSlider::valueChanged, this, [this, saveWeaponAutoFire](int v) {
+            autoFireBurstMs_.store(v);
+            burstValLbl_->setText(QString("%1 ms").arg(v));
+            if (!burstSlider_->isSliderDown()) saveWeaponAutoFire(false);
+        });
+        connect(burstSlider_, &QSlider::sliderReleased, this, [saveWeaponAutoFire]() { saveWeaponAutoFire(true); });
 
         auto *row = new QHBoxLayout();
         newBtn_ = button("Nouvelle arme...", row);
@@ -255,27 +330,39 @@ private:
             spin_->setValue(w.recoil);
             spinX_->setValue(w.recoilX);
         }
-        const bool hasRecoil = !name.isEmpty() && w.type.isEmpty();
+        const bool hasWeapon = !name.isEmpty();
+        const bool hasRecoil = hasWeapon && w.type.isEmpty();
         spin_->setEnabled(hasRecoil);
         spinX_->setEnabled(hasRecoil);
-        typeLbl_->setText(name.isEmpty()           ? QString("Aucune arme : réglages de visée généraux")
+        typeLbl_->setText(!hasWeapon               ? QString("Aucune arme : tir automatique désactivé")
                           : w.type == "sniper"     ? QString("Sniper · sans recul")
                           : w.type == "pistolet"   ? QString("Pistolet · sans recul")
                                                    : QString("Arme automatique"));
         if (applyAim_) applyAim_(name, w.aim.gain > 0.0 ? &w.aim : nullptr);
-        autoBox_->setEnabled(!name.isEmpty());
-        showAutoFire(liveAim_ && liveAim_().autoFire);
+
+        const bool af = hasWeapon && w.aim.autoFire;
+        const int rad = std::clamp(w.aim.radius, 5, 80);
+        const int burst = std::clamp(w.aim.burst, 0, 1500);
+        {
+            const QSignalBlocker bAuto(autoBox_), bRad(fireSlider_), bBurst(burstSlider_);
+            autoBox_->setChecked(af);
+            autoBox_->update();
+            fireSlider_->setValue(rad);
+            fireValLbl_->setText(QString("%1 px").arg(rad));
+            burstSlider_->setValue(burst);
+            burstValLbl_->setText(QString("%1 ms").arg(burst));
+        }
+        autoBox_->setEnabled(hasWeapon);
+        autoFireBox_->setVisible(hasWeapon && af);
+        autoFire_.store(af);
+        autoFireRadiusPx_.store(rad);
+        autoFireBurstMs_.store(burst);
+
         recoilPct_.store(spin_->value());
         recoilXPct_.store(spinX_->value());
-        rapidBox_->setEnabled(!name.isEmpty());
+        rapidBox_->setEnabled(hasWeapon);
         rapidFire_.store(w.rapid);
         QSettings(iniPath_, QSettings::IniFormat).setValue("recul_arme_active", name);
-    }
-
-    void showAutoFire(bool on) {
-        const QSignalBlocker block(autoBox_);
-        autoBox_->setChecked(on);
-        autoBox_->update();
     }
 
     void save(const QString &name, WeaponStore::Weapon w) {
@@ -638,9 +725,13 @@ private:
         finishBtn_->setVisible(rec);
         cancelBtn_->setVisible(rec);
         combo_->setEnabled(!rec && !cal);
-        spin_->setEnabled(!rec && !cal && !current().isEmpty());
-        spinX_->setEnabled(spin_->isEnabled());
-        rapidBox_->setEnabled(spin_->isEnabled());
+        const bool canEditWeapon = !rec && !cal && !current().isEmpty();
+        const bool hasRecoil = canEditWeapon && store_.get(current()).type.isEmpty();
+        spin_->setEnabled(hasRecoil);
+        spinX_->setEnabled(hasRecoil);
+        rapidBox_->setEnabled(canEditWeapon);
+        autoBox_->setEnabled(canEditWeapon);
+        autoFireBox_->setEnabled(canEditWeapon);
         newBtn_->setEnabled(!rec && !cal);
         manageBtn_->setEnabled(!rec && !cal);
         calibBtn_->setEnabled(!rec);
@@ -668,8 +759,8 @@ private:
         dlg.setWindowTitle("Armes enregistrées");
         dlg.resize(640, 340);
         auto *lay = new QVBoxLayout(&dlg);
-        auto *table = new QTableWidget(0, 5, &dlg);
-        table->setHorizontalHeaderLabels({"Arme", "Vert. / Horiz.", "Recul mesuré", "Chargeurs", "Date"});
+        auto *table = new QTableWidget(0, 6, &dlg);
+        table->setHorizontalHeaderLabels({"Arme", "Vert. / Horiz.", "Tir auto", "Recul mesuré", "Chargeurs", "Date"});
         table->setSelectionBehavior(QAbstractItemView::SelectRows);
         table->setSelectionMode(QAbstractItemView::SingleSelection);
         table->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -701,7 +792,11 @@ private:
             table->setRowCount(names.size());
             for (int r = 0; r < names.size(); ++r) {
                 const WeaponStore::Weapon w = store_.get(names[r]);
+                const QString afTxt = w.aim.autoFire
+                                          ? QString("ON (%1 px / %2 ms)").arg(w.aim.radius).arg(w.aim.burst)
+                                          : QString("OFF");
                 const QStringList cells{names[r], QString("%1 % / %2 %").arg(w.recoil, 0, 'f', 1).arg(w.recoilX, 0, 'f', 1),
+                                        afTxt,
                                         w.speed > 0 ? QString("%1 px/s").arg(w.speed, 0, 'f', 0) : QString("-"),
                                         w.mags > 0 ? QString::number(w.mags) : QString("-"),
                                         w.date.isEmpty() ? QString("-") : w.date};
@@ -760,6 +855,9 @@ private:
     std::atomic<double> &recoilPct_;
     std::atomic<double> &recoilXPct_;
     std::atomic<bool> &rapidFire_;
+    std::atomic<bool> &autoFire_;
+    std::atomic<int> &autoFireRadiusPx_;
+    std::atomic<int> &autoFireBurstMs_;
     bool recordRapid_ = false;
     QString pendingName_, pendingType_;
     WeaponStore::Aim pendingAim_;
@@ -768,6 +866,11 @@ private:
     LiveAim liveAim_;
     QLabel *typeLbl_ = nullptr;
     QCheckBox *autoBox_ = nullptr;
+    QWidget *autoFireBox_ = nullptr;
+    QSlider *fireSlider_ = nullptr;
+    QLabel *fireValLbl_ = nullptr;
+    QSlider *burstSlider_ = nullptr;
+    QLabel *burstValLbl_ = nullptr;
     QCheckBox *rapidBox_ = nullptr;
     std::filesystem::path dir_;
     QString iniPath_;
