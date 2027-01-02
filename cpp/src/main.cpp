@@ -58,6 +58,7 @@
 #include "cursor_hide.hpp"
 #include "temoins.hpp"
 #include "etat_panel.hpp"
+#include "gps_panel.hpp"
 #include "splash.hpp"
 #include "yolo.hpp"
 #ifdef _WIN32
@@ -2946,6 +2947,32 @@ public:
         ui::card("Message d'arme", screenTab, noticePanel->messageSwitch())->addWidget(noticePanel->messageBox());
         ui::card("Alerte RELOAD", screenTab, noticePanel->reloadSwitch())->addWidget(noticePanel->reloadBox());
 
+        auto *gpsPanel = new GpsPanel(
+            settingsFilePath(),
+            [this](const GpsConfig &cfg) {
+                const bool change = cfg.actif != gps_.actif.load();
+                gpsCfg_ = cfg;
+                gps_.actif.store(cfg.actif);
+                gps_.zoneX.store(cfg.x);
+                gps_.zoneY.store(cfg.y);
+                gps_.zoneTaille.store(cfg.taille);
+                gps_.tracer.store(cfg.trace);
+                gps_.montrerCadre.store(cfg.cadre);
+                gpsX_.store(cfg.posX);
+                gpsY_.store(cfg.posY);
+                gpsRedessiner_ = true;
+                overlayDirty_ = true;
+                dispCv_.notify_one();
+                if (change && gpsPret_) logMessage(QString("[GPS] %1").arg(cfg.actif ? "ACTIVE" : "DESACTIVE"));
+                gpsPret_ = true;
+            },
+            [this]() { gpsEssaiJusqua_ = std::chrono::steady_clock::now() + std::chrono::seconds(3); },
+            screenTab->parentWidget());
+        ui::card("GPS mini-carte", screenTab, gpsPanel->titleSwitch())->addWidget(gpsPanel);
+        auto *gpsTimer = new QTimer(this);
+        QObject::connect(gpsTimer, &QTimer::timeout, this, [this]() { refreshGps(); });
+        gpsTimer->start(100);
+
         auto *temoinsCheck = new ToggleSwitch("", this);
         temoinsCheck->setAccessibleName("Témoins des fonctions");
         temoinsCheck->setChecked(temoinsOn_);
@@ -3007,6 +3034,7 @@ public:
                  return oui(recoilPct_.load() != 0.0 || recoilXPct_.load() != 0.0); }},
         }, couleurTemoins, this);
         new etat::Carte("Affichage", etatTab, {
+            {-1, "GPS mini-carte", [this, oui] { return oui(gps_.actif.load()); }},
             {-1, "Cadres de détection", [this, oui] { return oui(showOverlays_.load()); }},
             {-1, "Message d'arme", [this, oui] { return oui(noticeCfg_.enabled); }},
             {-1, "Alerte RELOAD", [this, oui] { return oui(noticeCfg_.reload); }},
@@ -3898,6 +3926,31 @@ private:
         dispCv_.notify_one();
     }
 
+    // Flèche du GPS mini-carte : redessinée quand la consigne change (thread UI)
+    void refreshGps() {
+        gps::Resultat res;
+        const bool essai = std::chrono::steady_clock::now() < gpsEssaiJusqua_;
+        if (essai) { // aperçu pour régler taille, couleurs et position
+            res.valide = true;
+            res.cote = 1;
+            res.rues = 1;
+        } else if (gps_.actif.load() && gpsCfg_.fleches && showHud_.load()) {
+            res = gps_.lire();
+        }
+        if (res == gpsAffiche_ && !gpsRedessiner_) return;
+        gpsRedessiner_ = false;
+        gpsAffiche_ = res;
+        gpsVisible_ = res.valide;
+        if (res.valide) {
+            std::lock_guard<std::mutex> lk(hudMutex_);
+            gpsImg_ = gps::fleche(res, gpsCfg_.couleur, gpsCfg_.branche, gpsCfg_.echelle / 100.0);
+            gpsCouleur_ = gpsCfg_.couleur;
+            gpsDirty_ = true;
+        }
+        overlayDirty_ = true;
+        dispCv_.notify_one();
+    }
+
     void refreshHudTexture() {
         const bool anyEnabled = showHud_.load() && (displayCfg_.showFps || displayCfg_.showCamFps);
         hudVisibleAtomic_.store(anyEnabled);
@@ -4276,6 +4329,18 @@ private:
                     needRedraw = true;
                 }
             }
+            if (gpsDirty_.exchange(false)) {
+                QImage fleche;
+                {
+                    std::lock_guard<std::mutex> lk(hudMutex_);
+                    fleche = gpsImg_;
+                }
+                if (!fleche.isNull()) {
+                    renderer.uploadToastBgra(fleche.constBits(), fleche.width(), fleche.height(),
+                                             static_cast<int>(fleche.bytesPerLine()), 3);
+                    needRedraw = true;
+                }
+            }
             if (temoinsDirty_.exchange(false)) {
                 QImage bande;
                 {
@@ -4404,6 +4469,37 @@ private:
                 }
             }
 
+            // GPS : cadre analysé (réglage) et chemin tracé sur la mini-carte
+            if (vidW > 0 && vidH > 0) {
+                const cv::Rect z = gps_.zone(vidW, vidH);
+                if (gps_.montrerCadre.load()) {
+                    addThickRectLines(lineVerts, z, vidW, vidH, 1.0f, 0.9f, 0.1f, 1.0f);
+                    addCircleLines(lineVerts, z.x + z.width * double(gps::kCx) / gps::kN,
+                                   z.y + z.height * double(gps::kCy) / gps::kN, z.width * 0.06, vidW, vidH,
+                                   1.0f, 0.9f, 0.1f, 1.0f);
+                }
+                if (gps_.actif.load() && gps_.tracer.load()) {
+                    QColor c;
+                    {
+                        std::lock_guard<std::mutex> lk(hudMutex_);
+                        c = gpsCouleur_;
+                    }
+                    const auto trace = gps_.lireTrace();
+                    for (size_t i = 1; i < trace.size(); ++i) {
+                        for (int e = -2; e <= 2; ++e) { // épaisseur : traits parallèles
+                            for (const bool horizontal : {true, false}) {
+                                for (const cv::Point &p : {trace[i - 1], trace[i]}) {
+                                    const float px = z.x + p.x * float(z.width) / gps::kN + (horizontal ? e * 0.7f : 0.f);
+                                    const float py = z.y + p.y * float(z.height) / gps::kN + (horizontal ? 0.f : e * 0.7f);
+                                    lineVerts.push_back({2.0f * px / vidW - 1.0f, 1.0f - 2.0f * py / vidH,
+                                                         float(c.redF()), float(c.greenF()), float(c.blueF()), 1.0f});
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Crosshair personnalisé GPU (indépendant de R, piloté par la section Crosshair Configuration)
             if (vidW > 0 && vidH > 0) {
                 CrosshairConfig chCfg;
@@ -4417,7 +4513,8 @@ private:
             const auto r0 = std::chrono::steady_clock::now();
             renderer.renderAndPresent(lineVerts, overlayLabels, hudVisibleAtomic_.load(), hudPositionAtomic_.load(), vsync_.load(), noticeVisible_.load(), noticePosition_.load(),
                                      reloadVisible_.load(), reloadPosition_.load(),
-                                     temoinsVisible_.load(), temoinsPosition_.load());
+                                     temoinsVisible_.load(), temoinsPosition_.load(),
+                                     gpsVisible_.load(), 1000 + gpsY_.load(), gpsX_.load());
             const auto r1 = std::chrono::steady_clock::now();
             lastRenderMs = std::chrono::duration<double, std::milli>(r1 - r0).count();
 
@@ -4952,6 +5049,7 @@ private:
             if (slot.data.empty() || frameW <= 0 || frameH <= 0) continue;
 
             // Zone du nom d'arme gardée pour l'OCR (copie 2 fois par seconde, lecture à la demande)
+            gps_.offrir(slot.data, frameW, frameH, slot.isNv12);
             weaponOcr_.offer(slot.isNv12 ? cv::Mat(frameH, frameW, CV_8UC1, const_cast<uint8_t *>(slot.data.data)) : slot.data);
 
             // Enregistrement du recul : mesure sur l'image native, indépendante du mode ROI / FULL
@@ -6244,6 +6342,15 @@ private:
     std::atomic<int> dropMaxPct_{70};           // Au-delà, l'ennemi est trop près pour s'allonger (100 = sans limite)
     std::atomic<bool> stickyLock_{false};       // La cible accrochée garde la priorité
     std::atomic<int> stickyForce_{60};          // 20..90 % : avantage donné à la cible accrochée
+    gps::Navigateur gps_;                       // analyse de la mini-carte dans son propre fil
+    gps::Resultat gpsAffiche_;
+    std::atomic<int> gpsX_{0}, gpsY_{150};      // position des flèches
+    GpsConfig gpsCfg_;
+    QColor gpsCouleur_{0, 255, 130};            // protégée par hudMutex_ (lue par le rendu)
+    bool gpsRedessiner_ = false, gpsPret_ = false;
+    std::chrono::steady_clock::time_point gpsEssaiJusqua_{};
+    QImage gpsImg_;
+    std::atomic<bool> gpsDirty_{false}, gpsVisible_{false};
     bool temoinsOn_ = true;                     // Pictogrammes des fonctions sur la vidéo
     std::atomic<int> temoinsPosition_{3};       // 0=Haut-Gauche ... 5=Bas-Droite
     std::array<std::atomic<int64_t>, temoins::Nombre> temoinVu_{}; // dernier déclenchement (ms)

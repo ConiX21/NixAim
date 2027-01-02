@@ -34,6 +34,8 @@ add_executable(VectorAim
     src/cursor_hide.hpp
     src/temoins.hpp
     src/etat_panel.hpp
+    src/gps.hpp
+    src/gps_panel.hpp
     src/titan_hid.hpp
     src/yolo.hpp
 )

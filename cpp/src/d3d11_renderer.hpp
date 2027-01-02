@@ -289,7 +289,7 @@ public:
     }
 
     void uploadToastBgra(const uint8_t *bgraData, int width, int height, int stepBytes, int slot = 0) {
-        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0 || slot < 0 || slot > 2) return;
+        if (!device_ || !ctx_ || !bgraData || width <= 0 || height <= 0 || slot < 0 || slot > 3) return;
         ID3D11Texture2D *&tex = texToast_[slot];
         ID3D11ShaderResourceView *&srv = srvToast_[slot];
         int &tw = toastW_[slot], &th = toastH_[slot];
@@ -363,7 +363,10 @@ public:
                           bool drawReload = false,
                           int reloadPosition = 4,
                           bool drawTemoins = false,
-                          int temoinsPosition = 3) {
+                          int temoinsPosition = 3,
+                          bool drawGps = false,
+                          int gpsPosition = 1150,
+                          int gpsDecalageX = 0) {
         if (!ctx_ || !rtv_ || !swapChain_) return;
 
         const float clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -466,7 +469,7 @@ public:
         }
 
         // 3) Overlay Affichage positionnable (FPS / vitesse cam) dans la zone vidéo (0 fenêtre enfant -> Direct Flip actif !)
-        const auto drawSprite = [&](ID3D11ShaderResourceView *sprite, int spriteW, int spriteH, int position, float shiftY) {
+        const auto drawSprite = [&](ID3D11ShaderResourceView *sprite, int spriteW, int spriteH, int position, float shiftY, float dx = 0.0f) {
             const float baseX = (vidW_ > 0 && vidH_ > 0) ? vp.TopLeftX : 0.0f;
             const float baseY = (vidW_ > 0 && vidH_ > 0) ? vp.TopLeftY : 0.0f;
             const float baseW = (vidW_ > 0 && vidH_ > 0) ? vp.Width    : static_cast<float>(fbW_);
@@ -514,6 +517,7 @@ public:
                 break;
             }
 
+            if (dx != 0.0f) hx = std::clamp(hx + dx * baseW / 1920.0f, baseX, std::max(baseX, baseX + baseW - hw));
             if (position != 6 && position < 1000) hy += (position >= 3 ? -shiftY : shiftY);
 
             D3D11_VIEWPORT hudVp{};
@@ -548,6 +552,9 @@ public:
         if (drawReload && srvToast_[1] && toastW_[1] > 0 && toastH_[1] > 0) {
             drawSprite(srvToast_[1], toastW_[1], toastH_[1], reloadPosition, 0.0f);
         }
+        if (drawGps && srvToast_[3] && toastW_[3] > 0 && toastH_[3] > 0) {
+            drawSprite(srvToast_[3], toastW_[3], toastH_[3], gpsPosition, 0.0f, static_cast<float>(gpsDecalageX));
+        }
         if (drawTemoins && srvToast_[2] && toastW_[2] > 0 && toastH_[2] > 0) {
             const float shift = (hudShown && temoinsPosition == hudPosition) ? static_cast<float>(hudH_) + 8.0f : 0.0f;
             drawSprite(srvToast_[2], toastW_[2], toastH_[2], temoinsPosition, shift);
@@ -571,7 +578,7 @@ public:
         }
         safeRelease(srvHud_);
         safeRelease(texHud_);
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             safeRelease(srvToast_[i]);
             safeRelease(texToast_[i]);
             toastW_[i] = toastH_[i] = 0;
@@ -830,10 +837,10 @@ private:
     int hudW_ = 0;
     int hudH_ = 0;
 
-    ID3D11Texture2D *texToast_[3] = {};
-    ID3D11ShaderResourceView *srvToast_[3] = {};
-    int toastW_[3] = {};
-    int toastH_[3] = {};
+    ID3D11Texture2D *texToast_[4] = {};
+    ID3D11ShaderResourceView *srvToast_[4] = {};
+    int toastW_[4] = {};
+    int toastH_[4] = {};
 };
 
 #endif // _WIN32
