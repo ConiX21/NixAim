@@ -17,6 +17,24 @@ fix32 recharger = 0.0;       // 1 = seuil munitions atteint, VectorAim demande u
 fix32 avant_recharger = 0.0; // etat precedent pour ne declencher qu'un seul appui court
 fix32 couteau = 0.0;         // 1 = spam couteau auto (toujours), 2 = uniquement si L2 maintenu
 fix32 demande_couteau = 0.0; // temoin actif tant que VectorAim demande le couteau (securise par CouteauActif)
+fix32 strafe_force = 0.0; // auto-strafe : amplitude du stick gauche demandee par VectorAim
+fix32 strafe_pas   = 0.0; // duree de chaque cote, en pas de 50 ms
+fix32 strafe_actif = 0.0; // temoin actif tant que VectorAim voit un ennemi
+fix32 strafe_sens  = 1.0; // 1 = droite, -1 = gauche
+fix32 strafe_temps = 0.0; // pas ecoules du cote en cours
+
+// Securite : coupe le strafe si aucun paquet VectorAim n'arrive pendant 150 ms
+combo StrafeActif {
+    strafe_actif = 1.0;
+    wait(150);
+    strafe_actif = 0.0;
+}
+
+// Horloge du strafe : un pas toutes les 50 ms
+combo StrafeHorloge {
+    wait(50);
+    strafe_temps = strafe_temps + 1.0;
+}
 
 // Spam rapide R3 / RS (BUTTON_6) tant qu'un ennemi reste tres proche
 combo Couteau {
@@ -83,6 +101,8 @@ main {
             gcv_read(24, &tir);
             gcv_read(28, &recharger);
             gcv_read(32, &couteau);
+            gcv_read(36, &strafe_force);
+            gcv_read(40, &strafe_pas);
         } else {
             aim_x = 0.0;
             aim_y = 0.0;
@@ -92,6 +112,13 @@ main {
             tir = 0.0;
             recharger = 0.0;
             couteau = 0.0;
+            strafe_force = 0.0;
+        }
+        if (strafe_force > 0.0) {
+            combo_restart(StrafeActif);
+        } else {
+            combo_stop(StrafeActif);
+            strafe_actif = 0.0;
         }
         // A chaque paquet recu : relance ou coupe la demande de tir et la securite visee
         if (aim_x != 0.0 || aim_y != 0.0) {
@@ -154,6 +181,20 @@ main {
         combo_run(Couteau);
     } else {
         combo_stop(Couteau);
+    }
+
+    // Auto-strafe : ennemi vu et tir en cours. Ton stick gauche pousse sur le cote reste prioritaire
+    if (strafe_actif == 1.0 && (ma_gachette == 1.0 || auto_tir == 1.0)
+        && get_actual(STICK_2_X) > -25.0 && get_actual(STICK_2_X) < 25.0) {
+        combo_run(StrafeHorloge);
+        if (strafe_temps >= strafe_pas) {
+            strafe_sens = strafe_sens * -1.0;
+            strafe_temps = 0.0;
+        }
+        set_val(STICK_2_X, strafe_sens * strafe_force);
+    } else {
+        combo_stop(StrafeHorloge);
+        strafe_temps = 0.0;
     }
 
     // Actif uniquement lorsque L2 / LT (BUTTON_8) est maintenu

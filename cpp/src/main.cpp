@@ -2332,6 +2332,53 @@ public:
             logMessage(QString("[Aim] Couteau auto (R3) uniquement en visee L2 : %1").arg(checked ? "OUI" : "NON"));
         });
 
+        // Carte : Auto-strafe en duel (stick gauche de gauche à droite pendant le tir)
+        auto *strafeCheck = new ToggleSwitch("", aimSec);
+        strafeCheck->setAccessibleName("Auto-strafe en duel");
+        strafeCheck->setChecked(autoStrafe_.load());
+        strafeCheck->setFocusPolicy(Qt::NoFocus);
+        strafeCheck->setToolTip("Pendant le tir (R2), tant qu'un ennemi est vu : le personnage se déplace de gauche à droite.\nTon stick gauche reste prioritaire dès que tu le pousses sur le côté.");
+        auto *strafeLay = ui::card("Auto-strafe en duel", aimTab, strafeCheck);
+
+        const auto addStrafeSlider = [this, strafeLay, aimSec](const QString &titre, const QString &unite,
+                                                               int mini, int maxi, int pas, std::atomic<int> &valeur) {
+            auto *hdr = new QHBoxLayout();
+            auto *lbl = new QLabel(titre, aimSec);
+            lbl->setObjectName("muted");
+            auto *val = new QLabel(QString("%1 %2").arg(valeur.load()).arg(unite), aimSec);
+            val->setObjectName("value");
+            hdr->addWidget(lbl);
+            hdr->addStretch(1);
+            hdr->addWidget(val);
+            strafeLay->addLayout(hdr);
+            auto *slider = new QSlider(Qt::Horizontal, aimSec);
+            slider->setRange(mini / pas, maxi / pas);
+            slider->setValue(valeur.load() / pas);
+            slider->setFocusPolicy(Qt::NoFocus);
+            strafeLay->addWidget(slider);
+            QObject::connect(slider, &QSlider::valueChanged, this, [this, slider, val, unite, pas, &valeur](int v) {
+                valeur.store(v * pas);
+                val->setText(QString("%1 %2").arg(v * pas).arg(unite));
+                if (!slider->isSliderDown()) saveSettings();
+            });
+            QObject::connect(slider, &QSlider::sliderReleased, this, [this]() { saveSettings(); });
+            return slider;
+        };
+        auto *strafeForceSlider = addStrafeSlider("Amplitude du stick", "%", 30, 100, 5, strafeForce_);
+        auto *strafeMsSlider = addStrafeSlider("Durée de chaque côté", "ms", 150, 800, 50, strafeMs_);
+
+        auto syncStrafeUi = [strafeForceSlider, strafeMsSlider](bool on) {
+            strafeForceSlider->setEnabled(on);
+            strafeMsSlider->setEnabled(on);
+        };
+        syncStrafeUi(autoStrafe_.load());
+        QObject::connect(strafeCheck, &QCheckBox::toggled, this, [this, syncStrafeUi](bool checked) {
+            autoStrafe_.store(checked);
+            syncStrafeUi(checked);
+            saveSettings();
+            logMessage(QString("[Aim] Auto-strafe en duel : %1").arg(checked ? "ACTIVE" : "DESACTIVE"));
+        });
+
         // ─── Onglet Armes ───
         auto *weaponLay = ui::card("Arme en main", weaponTab);
         QWidget *weaponSec = weaponTab->parentWidget();
@@ -3170,6 +3217,9 @@ private:
         autoMeleeEnabled_.store(s.value("aim/autoMelee", autoMeleeEnabled_.load()).toBool());
         autoMeleeHeightPct_.store(std::clamp(s.value("aim/autoMeleeHeightPct", autoMeleeHeightPct_.load()).toInt(), 25, 75));
         autoMeleeRequireAds_.store(s.value("aim/autoMeleeRequireAds", autoMeleeRequireAds_.load()).toBool());
+        autoStrafe_.store(s.value("aim/autoStrafe", autoStrafe_.load()).toBool());
+        strafeForce_.store(std::clamp(s.value("aim/strafeForce", strafeForce_.load()).toInt(), 30, 100));
+        strafeMs_.store(std::clamp(s.value("aim/strafeMs", strafeMs_.load()).toInt(), 150, 800));
         proportionalAim_.store(s.value("aim/proportional", proportionalAim_.load()).toBool());
         proportionalBeforeRandom_ = s.value("aim/proportionalBeforeRandom", false).toBool();
         aimBodyPct_.store(std::clamp(s.value("aim/bodyPct", aimBodyPct_.load()).toInt(), 0, 100));
@@ -3237,6 +3287,9 @@ private:
         s.setValue("aim/autoMelee", autoMeleeEnabled_.load());
         s.setValue("aim/autoMeleeHeightPct", autoMeleeHeightPct_.load());
         s.setValue("aim/autoMeleeRequireAds", autoMeleeRequireAds_.load());
+        s.setValue("aim/autoStrafe", autoStrafe_.load());
+        s.setValue("aim/strafeForce", strafeForce_.load());
+        s.setValue("aim/strafeMs", strafeMs_.load());
         s.setValue("aim/proportional", proportionalAim_.load());
         s.setValue("aim/proportionalBeforeRandom", proportionalBeforeRandom_);
         s.setValue("aim/bodyPct", aimBodyPct_.load());
@@ -4473,6 +4526,7 @@ private:
         std::chrono::steady_clock::time_point fireUntil{};
         int meleeHits = 0;
         std::chrono::steady_clock::time_point meleeHoldUntil{};
+        std::chrono::steady_clock::time_point strafeUntil{};
         std::chrono::steady_clock::time_point lastMeleeLog{};
         struct HeldBody {
             cv::Rect rect;
@@ -5441,10 +5495,22 @@ private:
                 // La rafale se poursuit pendant sa durée minimale configurée pour cette arme (résiste au flash du canon)
                 const bool fire = allowed && !meleeActive && nowFire < fireUntil;
                 wasFiring = fire;
+                // 10e et 11e valeurs : auto-strafe (amplitude du stick, puis durée d'un côté en pas de 50 ms,
+                // les valeurs envoyées étant bornées à 100). Le script ne l'applique que pendant le tir.
+                const bool strafeAllowed = autoStrafe_.load() && trackingActif_.load() && !recording && !calibrating;
+                if (!strafeAllowed) {
+                    strafeUntil = std::chrono::steady_clock::time_point{};
+                } else if (trackFresh) {
+                    strafeUntil = nowFire + std::chrono::milliseconds(300); // tolère quelques images sans ennemi
+                }
+                const bool strafing = strafeAllowed && !meleeActive && nowFire < strafeUntil;
+                const double strafe = strafing ? double(strafeForce_.load()) : 0.0;
+                const double strafePas = strafing ? double(strafeMs_.load() / 50) : 0.0;
                 predictor.record(std::chrono::steady_clock::now(), sentRx, sentRy);
                 if (wasCalibrating && !calibrating) predictor.load(calibrationPath); // nouvelle calibration
                 wasCalibrating = calibrating;
-                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0, recharger, couteau});
+                written = t2.send({1.0, sentRx, sentRy, recul, reculX, rapide, fire ? 1.0 : 0.0, recharger, couteau,
+                                   strafe, strafePas});
             }
 
             // 4) APRÈS envoi Titan Two : récupère les corps déjà calculés en parallèle (zéro attente avant envoi T2 !)
@@ -5773,6 +5839,9 @@ private:
     std::atomic<bool> bodyFallbackAim_{true};   // Accroche soldats confirmés (hors alliés) dans tout le ROI avant tag jaune
     std::atomic<bool> autoMeleeEnabled_{false}; // Coup de couteau automatique (R3) sur ennemi très proche
     std::atomic<int> autoMeleeHeightPct_{42};   // Hauteur mini de l'ennemi en % de l'écran (25..75%)
+    std::atomic<bool> autoStrafe_{false};       // Auto-strafe pendant le tir quand un ennemi est vu
+    std::atomic<int> strafeForce_{70};          // Amplitude du stick gauche (30..100 %)
+    std::atomic<int> strafeMs_{300};            // Durée de chaque côté (150..800 ms)
     std::atomic<bool> autoMeleeRequireAds_{false}; // Si vrai, R3 uniquement lorsque L2 est maintenu
     std::atomic<double> recoilXPct_{0.0}; // compensation horizontale (- = gauche)
     std::atomic<bool> rapidFire_{false};  // tir rapide de l'arme active
